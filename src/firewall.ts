@@ -45,7 +45,7 @@ import type {
   ReviewLevel,
 } from "./types.js";
 
-export const SDK_VERSION = "0.11.1";
+export const SDK_VERSION = "0.11.2";
 export const DEFAULT_TIMEOUT_MS = 10_000;
 const DEFAULT_MAX_RETRIES = 5;
 const MAX_BACKOFF_SECONDS = 30;
@@ -511,6 +511,37 @@ function createAttemptSignal(timeoutMs: number, callerSignal?: AbortSignal): Att
   };
 }
 
+interface CallerLink {
+  /** Settle with `work`, or reject with the caller's reason as soon as the caller aborts. */
+  until<T>(work: PromiseLike<T> | T): Promise<T>;
+  dispose(): void;
+}
+
+/**
+ * Forwards a caller abort to one operation's controller and to whoever awaits
+ * its work. The caller signal may be shared across siblings, so the listener is
+ * released by `dispose()` once the operation no longer needs it.
+ */
+function linkCaller(callerSignal: AbortSignal | undefined, controller: AbortController): CallerLink {
+  if (callerSignal === undefined) {
+    return { until: (work) => Promise.resolve(work), dispose: () => undefined };
+  }
+  let onAbort: () => void = () => undefined;
+  const cancelled = new Promise<never>((_resolve, reject) => {
+    onAbort = () => {
+      // Reject first so an operation that fails differently on abort cannot replace the reason.
+      reject(callerSignal.reason);
+      controller.abort(callerSignal.reason);
+    };
+  });
+  cancelled.catch(() => undefined);
+  callerSignal.addEventListener("abort", onAbort, { once: true });
+  return {
+    until: (work) => Promise.race([work, cancelled]),
+    dispose: () => callerSignal.removeEventListener("abort", onAbort),
+  };
+}
+
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     if (signal?.aborted) {
@@ -588,7 +619,8 @@ export class Firewall {
 
   /**
    * Run an operation while its input is classified and withhold a blocked result.
-   * The operation's signal aborts when a block arrives before it finishes.
+   * The operation's signal aborts when a block arrives before it finishes, and
+   * when the caller's `signal` aborts at any point before `protect()` settles.
    */
   async protect<TResult>(
     operation: (signal: AbortSignal) => PromiseLike<TResult> | TResult,
@@ -596,38 +628,58 @@ export class Firewall {
   ): Promise<TResult> {
     const { text, output, ...request } = options;
     const requestedMode = validateMode(options.mode) ?? this.mode;
+    const callerSignal = request.signal;
+    callerSignal?.throwIfAborted();
     const controller = new AbortController();
-    if (requestedMode === "shadow" || requestedMode === "warn") {
-      const observed = this.observable(request);
-      if (observed !== undefined) {
-        void this.background(text, observed);
+    const caller = linkCaller(callerSignal, controller);
+    try {
+      if (requestedMode === "shadow" || requestedMode === "warn") {
+        // Background classifications never follow the caller's signal, so a cancelled
+        // operation does not cancel the detached input check.
+        const observed = this.observable(request);
+        if (observed !== undefined) {
+          void this.background(text, observed);
+        }
+        const result = await caller.until(operation(controller.signal));
+        callerSignal?.throwIfAborted();
+        if (observed !== undefined && output !== undefined) {
+          const generated = output(result);
+          // The extractor may have aborted the caller.
+          callerSignal?.throwIfAborted();
+          void this.background(generated, outputRequest(observed));
+        }
+        return result;
       }
-      const result = await operation(controller.signal);
-      if (observed !== undefined && output !== undefined) {
-        void this.background(output(result), outputRequest(observed));
+      const input = snapshotRequest(request);
+      const conversation = conversationId(input.metadata);
+      const outputOptions = outputRequest(input);
+      const verdict = this.pending.submit(() => this.enforce(text, input), conversation, input.signal);
+      const [, result] = await caller.until(Promise.all([
+        verdict.catch((error: unknown) => {
+          controller.abort(error);
+          throw error;
+        }),
+        Promise.resolve().then(() => {
+          // The caller may have aborted after protect() returned its promise.
+          callerSignal?.throwIfAborted();
+          return operation(controller.signal);
+        }),
+      ]));
+      callerSignal?.throwIfAborted();
+      if (output !== undefined) {
+        const generated = output(result);
+        // The extractor may have aborted the caller.
+        callerSignal?.throwIfAborted();
+        await caller.until(this.pending.submit(
+          () => this.enforce(generated, outputOptions),
+          conversation,
+          input.signal,
+        ));
       }
       return result;
+    } finally {
+      caller.dispose();
     }
-    const input = snapshotRequest(request);
-    const conversation = conversationId(input.metadata);
-    const outputOptions = outputRequest(input);
-    const verdict = this.pending.submit(() => this.enforce(text, input), conversation, input.signal);
-    const [, result] = await Promise.all([
-      verdict.catch((error: unknown) => {
-        controller.abort(error);
-        throw error;
-      }),
-      Promise.resolve().then(() => operation(controller.signal)),
-    ]);
-    if (output !== undefined) {
-      const generated = output(result);
-      await this.pending.submit(
-        () => this.enforce(generated, outputOptions),
-        conversation,
-        input.signal,
-      );
-    }
-    return result;
   }
 
   /** Wait for classifications still running in the background. */

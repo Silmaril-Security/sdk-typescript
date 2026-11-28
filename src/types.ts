@@ -94,6 +94,14 @@ export interface ClassifyOptions {
 }
 
 export interface ProtectOptions<TResult> extends ClassifyOptions {
+  /**
+   * Cancels this `protect()` call only, at any point before it settles. Aborting
+   * aborts the operation's signal and rejects with the signal's reason, even
+   * after the input verdict has passed. A signal that is already aborted rejects
+   * before the operation starts. A background classification in Shadow or Warn is
+   * not cancelled.
+   */
+  signal?: AbortSignal;
   /** Input classified while the operation runs. */
   text: string;
   /** Extracts model output to classify as llm_output before the result is returned. */
