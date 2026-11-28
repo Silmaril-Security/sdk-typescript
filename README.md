@@ -591,7 +591,14 @@ classification that is still waiting.
 
 Aborting the `signal` you pass stops a classification that is still waiting
 for its turn, rejects `protect()` with the signal's reason, and aborts your
-operation's signal. Classifications queued after it keep their order.
+operation's signal. This holds at any point before `protect()` settles: while
+the operation is running after the input verdict, while the `output` check is
+pending, and in Shadow and Warn. A signal that is already aborted rejects
+`protect()` before your operation starts. A block that lands first still
+rejects with `FirewallBlockedException`. Classifications queued after the
+aborted one keep their order, and other `protect()` calls are unaffected. In
+Shadow and Warn the input check already started keeps running in the
+background after an abort, and no output check is started.
 
 A background classification retries once, never rejects, logs its failure with
 `console.warn`, and does not follow the caller's `signal`. One that would

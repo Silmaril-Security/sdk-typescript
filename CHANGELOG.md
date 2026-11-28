@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.11.2
+
+- Keep protect() responsive to caller cancellation through operation and output handling.
+
 ## 0.11.1
 
 - Pin the Vercel AI SDK install recipes to compatible AI SDK and OpenAI

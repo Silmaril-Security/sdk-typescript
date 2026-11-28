@@ -72,6 +72,189 @@ describe("Firewall.protect", () => {
   });
 });
 
+describe("Firewall.protect caller cancellation", () => {
+  const untilAborted = (signal: AbortSignal): Promise<string> => new Promise((_resolve, reject) => {
+    signal.addEventListener("abort", () => reject(new Error("operation noticed abort")));
+  });
+
+  it("rejects with the caller's reason and aborts the operation after the input verdict passed", async () => {
+    const gated = gatedFirewall();
+    const controller = new AbortController();
+    let operationSignal: AbortSignal | undefined;
+
+    const outcome = gated.firewall.protect((signal) => {
+      operationSignal = signal;
+      return untilAborted(signal);
+    }, { text: "prompt", signal: controller.signal });
+    await gated.arrived(1);
+    gated.calls[0]!.resolve();
+    await settleQueue();
+    expect(operationSignal?.aborted).toBe(false);
+
+    const reason = new Error("caller went away");
+    controller.abort(reason);
+
+    await expect(outcome).rejects.toBe(reason);
+    expect(operationSignal?.aborted).toBe(true);
+    expect(operationSignal?.reason).toBe(reason);
+  });
+
+  it.each(["succeeds", "fails"] as const)("rejects with the caller's reason when the operation ignores its signal and later %s", async (ending) => {
+    const gated = gatedFirewall();
+    const controller = new AbortController();
+    let settle!: () => void;
+    const late = new Promise<string>((resolve, reject) => {
+      settle = () => (ending === "succeeds" ? resolve("too late") : reject(new Error("failed after the caller left")));
+    });
+
+    const outcome = gated.firewall.protect(() => late, { text: "prompt", signal: controller.signal });
+    await gated.arrived(1);
+    gated.calls[0]!.resolve();
+    await settleQueue();
+    const reason = new Error("caller went away");
+    controller.abort(reason);
+
+    await expect(outcome).rejects.toBe(reason);
+    settle();
+    await settleQueue();
+  });
+
+  it("rejects an already aborted signal before starting the operation or a classification", async () => {
+    const gated = gatedFirewall();
+    const operation = vi.fn(async () => "answer");
+    const reason = new Error("already gone");
+
+    await expect(gated.firewall.protect(operation, { text: "prompt", signal: AbortSignal.abort(reason) }))
+      .rejects.toBe(reason);
+    await expect(gated.firewall.protect(operation, {
+      text: "prompt",
+      mode: "shadow",
+      signal: AbortSignal.abort(reason),
+    })).rejects.toBe(reason);
+
+    expect(operation).not.toHaveBeenCalled();
+    expect(gated.calls).toHaveLength(0);
+  });
+
+  it("does not start the operation when the caller aborts before its microtask runs", async () => {
+    const gated = gatedFirewall();
+    const controller = new AbortController();
+    const operation = vi.fn(async () => "answer");
+    const reason = new Error("caller went away");
+
+    const outcome = gated.firewall.protect(operation, { text: "prompt", signal: controller.signal });
+    controller.abort(reason);
+
+    await expect(outcome).rejects.toBe(reason);
+    expect(operation).not.toHaveBeenCalled();
+  });
+
+  it.each(["block", "shadow"] as const)("does not classify output when the extractor aborts the caller in %s mode", async (mode) => {
+    const gated = gatedFirewall({ mode });
+    const controller = new AbortController();
+    const reason = new Error("caller went away");
+
+    const outcome = gated.firewall.protect(async () => "generated", {
+      text: "prompt",
+      output: (result) => {
+        controller.abort(reason);
+        return result;
+      },
+      signal: controller.signal,
+    });
+    await gated.arrived(1);
+    gated.calls[0]!.resolve();
+
+    await expect(outcome).rejects.toBe(reason);
+    await gated.firewall.flush();
+    expect(gated.calls.map((call) => call.text)).toEqual(["prompt"]);
+  });
+
+  it("rejects while the output check is in flight", async () => {
+    const gated = gatedFirewall();
+    const controller = new AbortController();
+
+    const outcome = gated.firewall.protect(async () => "generated", {
+      text: "prompt",
+      output: (result) => result,
+      signal: controller.signal,
+    });
+    await gated.arrived(1);
+    gated.calls[0]!.resolve();
+    await gated.arrived(2);
+    const reason = new Error("caller went away");
+    controller.abort(reason);
+
+    await expect(outcome).rejects.toBe(reason);
+  });
+
+  it.each(["shadow", "warn"] as const)("rejects in %s mode without cancelling the background input check", async (mode) => {
+    const gated = gatedFirewall({ mode });
+    const controller = new AbortController();
+    const output = vi.fn((result: string) => result);
+    let operationSignal: AbortSignal | undefined;
+
+    const outcome = gated.firewall.protect((signal) => {
+      operationSignal = signal;
+      return untilAborted(signal);
+    }, { text: "prompt", output, signal: controller.signal });
+    await gated.arrived(1);
+    const reason = new Error("caller went away");
+    controller.abort(reason);
+
+    await expect(outcome).rejects.toBe(reason);
+    expect(operationSignal?.reason).toBe(reason);
+    expect(gated.calls[0]!.options?.signal).toBeUndefined();
+    gated.calls[0]!.resolve();
+    await gated.firewall.flush();
+    expect(output).not.toHaveBeenCalled();
+    expect(gated.calls).toHaveLength(1);
+  });
+
+  it("keeps a block that landed first ahead of a later caller abort", async () => {
+    const gated = gatedFirewall();
+    const controller = new AbortController();
+
+    const outcome = gated.firewall.protect((signal) => untilAborted(signal), {
+      text: "attack",
+      signal: controller.signal,
+    });
+    await gated.arrived(1);
+    gated.calls[0]!.resolve("MALICIOUS");
+    await expect(outcome).rejects.toBeInstanceOf(FirewallBlockedException);
+    controller.abort(new Error("too late"));
+    await settleQueue();
+  });
+
+  it("leaves sibling operations and the shared signal's listeners alone", async () => {
+    const gated = gatedFirewall();
+    const controller = new AbortController();
+    const add = vi.spyOn(controller.signal, "addEventListener");
+    const remove = vi.spyOn(controller.signal, "removeEventListener");
+
+    const completed = gated.firewall.protect(async () => "done", { text: "completes", signal: controller.signal });
+    await gated.arrived(1);
+    gated.calls[0]!.resolve();
+    await expect(completed).resolves.toBe("done");
+    // The gated classifier's own listener is not released; protect() must release its own.
+    const added = add.mock.calls.filter(([type]) => type === "abort").map(([, listener]) => listener);
+    const removed = remove.mock.calls.filter(([type]) => type === "abort").map(([, listener]) => listener);
+    expect(removed).toHaveLength(1);
+    expect(added).toContain(removed[0]);
+
+    const other = gated.firewall.protect(async () => "independent", { text: "other" });
+    const cancelled = gated.firewall.protect((signal) => untilAborted(signal), {
+      text: "cancelled",
+      signal: controller.signal,
+    });
+    await gated.arrived(3);
+    controller.abort(new Error("caller went away"));
+    await expect(cancelled).rejects.toThrow("caller went away");
+    gated.calls[1]!.resolve();
+    await expect(other).resolves.toBe("independent");
+  });
+});
+
 describe("background classifications", () => {
   it("are sent in order within one conversation", async () => {
     const held = heldFirewall(["BENIGN"], { mode: "shadow" });
