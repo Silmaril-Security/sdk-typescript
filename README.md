@@ -35,10 +35,10 @@ This SDK is distributed as an npm package.
 npm install @silmaril-security/sdk
 ```
 
-Pin version 0.11.2 for reproducible installs:
+Pin version 0.11.3 for reproducible installs:
 
 ```sh
-npm install @silmaril-security/sdk@0.11.2
+npm install @silmaril-security/sdk@0.11.3
 ```
 
 Requires Node 20 or later.
@@ -605,8 +605,9 @@ A background classification retries once, never rejects, logs its failure with
 exceed `maxQueued` unjoined checks for its conversation, or
 `maxConcurrent * maxQueued` background checks across all conversations
 (2,048 by default), is dropped with a warning. `await fw.flush()` waits for
-background classifications to finish, for example before a serverless handler
-returns.
+every classification outstanding on the client to finish, for example before a
+serverless handler returns. That includes foreground checks, so a `protect()`
+call still running on the same client delays it.
 
 ## Migration Notes
 

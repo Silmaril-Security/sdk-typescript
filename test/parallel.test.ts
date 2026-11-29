@@ -170,6 +170,69 @@ describe("Firewall.protect caller cancellation", () => {
     expect(gated.calls.map((call) => call.text)).toEqual(["prompt"]);
   });
 
+  it.each(["block", "shadow", "warn"] as const)("keeps the caller's reason when the operation aborts the caller and then throws synchronously in %s mode", async (mode) => {
+    const gated = gatedFirewall({ mode });
+    const controller = new AbortController();
+    const reason = new Error("caller went away");
+
+    const outcome = gated.firewall.protect(() => {
+      controller.abort(reason);
+      throw new Error("operation failed after the abort");
+    }, { text: "prompt", signal: controller.signal });
+    await gated.arrived(1);
+    gated.calls[0]!.resolve();
+
+    await expect(outcome).rejects.toBe(reason);
+    await gated.firewall.flush();
+  });
+
+  it.each(["block", "shadow", "warn"] as const)("keeps the caller's reason when the extractor aborts the caller and then throws in %s mode", async (mode) => {
+    const gated = gatedFirewall({ mode });
+    const controller = new AbortController();
+    const reason = new Error("caller went away");
+
+    const outcome = gated.firewall.protect(async () => "generated", {
+      text: "prompt",
+      output: () => {
+        controller.abort(reason);
+        throw new Error("extractor failed after the abort");
+      },
+      signal: controller.signal,
+    });
+    await gated.arrived(1);
+    gated.calls[0]!.resolve();
+
+    await expect(outcome).rejects.toBe(reason);
+    await gated.firewall.flush();
+    expect(gated.calls.map((call) => call.text)).toEqual(["prompt"]);
+  });
+
+  it.each(["block", "shadow", "warn"] as const)("propagates a synchronous operation or extractor failure while the caller is active in %s mode", async (mode) => {
+    const gated = gatedFirewall({ mode });
+    const controller = new AbortController();
+    const operationFailure = new Error("operation failed");
+    const extractorFailure = new Error("extractor failed");
+
+    const failedOperation = gated.firewall.protect(() => {
+      throw operationFailure;
+    }, { text: "prompt", signal: controller.signal });
+    await gated.arrived(1);
+    gated.calls[0]!.resolve();
+    await expect(failedOperation).rejects.toBe(operationFailure);
+
+    const failedExtractor = gated.firewall.protect(async () => "generated", {
+      text: "prompt",
+      output: () => {
+        throw extractorFailure;
+      },
+      signal: controller.signal,
+    });
+    await gated.arrived(2);
+    gated.calls[1]!.resolve();
+    await expect(failedExtractor).rejects.toBe(extractorFailure);
+    await gated.firewall.flush();
+  });
+
   it("rejects while the output check is in flight", async () => {
     const gated = gatedFirewall();
     const controller = new AbortController();
