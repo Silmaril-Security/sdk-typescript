@@ -45,7 +45,7 @@ import type {
   ReviewLevel,
 } from "./types.js";
 
-export const SDK_VERSION = "0.11.2";
+export const SDK_VERSION = "0.11.3";
 export const DEFAULT_TIMEOUT_MS = 10_000;
 const DEFAULT_MAX_RETRIES = 5;
 const MAX_BACKOFF_SECONDS = 30;
@@ -514,6 +514,8 @@ function createAttemptSignal(timeoutMs: number, callerSignal?: AbortSignal): Att
 interface CallerLink {
   /** Settle with `work`, or reject with the caller's reason as soon as the caller aborts. */
   until<T>(work: PromiseLike<T> | T): Promise<T>;
+  /** Run a synchronous callback, throwing the caller's reason instead of its error once the caller has aborted. */
+  run<T>(callback: () => T): T;
   dispose(): void;
 }
 
@@ -524,7 +526,7 @@ interface CallerLink {
  */
 function linkCaller(callerSignal: AbortSignal | undefined, controller: AbortController): CallerLink {
   if (callerSignal === undefined) {
-    return { until: (work) => Promise.resolve(work), dispose: () => undefined };
+    return { until: (work) => Promise.resolve(work), run: (callback) => callback(), dispose: () => undefined };
   }
   let onAbort: () => void = () => undefined;
   const cancelled = new Promise<never>((_resolve, reject) => {
@@ -538,6 +540,14 @@ function linkCaller(callerSignal: AbortSignal | undefined, controller: AbortCont
   callerSignal.addEventListener("abort", onAbort, { once: true });
   return {
     until: (work) => Promise.race([work, cancelled]),
+    run: (callback) => {
+      try {
+        return callback();
+      } catch (error) {
+        callerSignal.throwIfAborted();
+        throw error;
+      }
+    },
     dispose: () => callerSignal.removeEventListener("abort", onAbort),
   };
 }
@@ -640,10 +650,10 @@ export class Firewall {
         if (observed !== undefined) {
           void this.background(text, observed);
         }
-        const result = await caller.until(operation(controller.signal));
+        const result = await caller.until(caller.run(() => operation(controller.signal)));
         callerSignal?.throwIfAborted();
         if (observed !== undefined && output !== undefined) {
-          const generated = output(result);
+          const generated = caller.run(() => output(result));
           // The extractor may have aborted the caller.
           callerSignal?.throwIfAborted();
           void this.background(generated, outputRequest(observed));
@@ -667,7 +677,7 @@ export class Firewall {
       ]));
       callerSignal?.throwIfAborted();
       if (output !== undefined) {
-        const generated = output(result);
+        const generated = caller.run(() => output(result));
         // The extractor may have aborted the caller.
         callerSignal?.throwIfAborted();
         await caller.until(this.pending.submit(
@@ -682,7 +692,12 @@ export class Firewall {
     }
   }
 
-  /** Wait for classifications still running in the background. */
+  /**
+   * Wait for every check queued on this client, foreground or background.
+   * `protect()` and the parallel or background checks of framework adapters are
+   * queued. Direct `classify()` and `classifyBatch()` calls are not, and the
+   * operation that `protect()` runs is not awaited.
+   */
   flush(): Promise<void> {
     return this.pending.drain();
   }

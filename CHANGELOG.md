@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.11.3
+
+- Reject `protect()` with the caller's abort reason when the operation or output
+  extractor aborts the caller and then throws synchronously.
+- Document that `flush()` waits for every check queued on the client,
+  foreground included, and not for direct `classify()` calls or the operation
+  that `protect()` runs.
+
 ## 0.11.2
 
 - Keep protect() responsive to caller cancellation through operation and output handling.
