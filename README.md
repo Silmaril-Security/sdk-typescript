@@ -605,9 +605,10 @@ A background classification retries once, never rejects, logs its failure with
 exceed `maxQueued` unjoined checks for its conversation, or
 `maxConcurrent * maxQueued` background checks across all conversations
 (2,048 by default), is dropped with a warning. `await fw.flush()` waits for
-every classification outstanding on the client to finish, for example before a
-serverless handler returns. That includes foreground checks, so a `protect()`
-call still running on the same client delays it.
+every check queued on the client to finish, foreground or background, for
+example before a serverless handler returns. `protect()` and the parallel or
+background checks of framework adapters are queued. Direct `classify()` calls
+are not, and `flush()` does not wait for the operation that `protect()` runs.
 
 ## Migration Notes
 

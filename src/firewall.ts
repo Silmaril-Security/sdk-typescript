@@ -693,8 +693,10 @@ export class Firewall {
   }
 
   /**
-   * Wait for every classification outstanding on this client, foreground or background.
-   * A `protect()` call still running on the same client delays the flush.
+   * Wait for every check queued on this client, foreground or background.
+   * `protect()` and the parallel or background checks of framework adapters are
+   * queued. Direct `classify()` and `classifyBatch()` calls are not, and the
+   * operation that `protect()` runs is not awaited.
    */
   flush(): Promise<void> {
     return this.pending.drain();
