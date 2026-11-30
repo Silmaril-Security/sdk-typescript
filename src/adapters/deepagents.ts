@@ -24,7 +24,7 @@ import { conversationId as conversationOf } from "../pending.js";
 import type { BlockResult, ClassifyEvent, ClassifyOptions, FirewallMode } from "../types.js";
 
 import { nativeThreadId, rejectConversationOptions } from "./thread-identity.js";
-import { Remembered, verdictKey } from "../verdicts.js";
+import { Remembered, digest, verdictKey } from "../verdicts.js";
 
 export const SAFE_TOOL_MESSAGE = "Silmaril Firewall blocked this tool interaction. Choose a different safe action.";
 export const SAFE_FINAL_MESSAGE = "Silmaril Firewall stopped this request after repeated unsafe actions.";
@@ -399,18 +399,28 @@ export function createDeepAgentsMiddleware(firewall: Firewall, options: DeepAgen
     return decision;
   };
 
-  const toolResultKey = (conversationId: string | undefined, toolCallId: string): string => JSON.stringify([conversationId ?? null, toolCallId]);
+  const toolResultKey = async (conversationId: string | undefined, toolCallId: string, text: string): Promise<string> =>
+    JSON.stringify([conversationId ?? null, toolCallId, await digest(text)]);
 
-  const unverifiedToolResults = (messages: readonly BaseMessage[], conversationId: string | undefined) => {
+  const unverifiedToolResults = async (messages: readonly BaseMessage[], conversationId: string | undefined) => {
     const lastModelTurn = lastIndexWhere(messages, (message) => AIMessage.isInstance(message));
-    return messages.flatMap((message, index) => index > lastModelTurn && ToolMessage.isInstance(message) && !isBlockedToolMessage(message)
-      ? [{
-        index,
-        message,
-        decision: toolResultChecks.take(toolResultKey(conversationId, message.tool_call_id))
-          ?? classify(textOf(message), HookLabel.TOOL_RESPONSE, conversationId, message.name),
-      }]
-      : []);
+    const results: Array<{ index: number; message: ToolMessage; decision: Promise<Decision> }> = [];
+    for (const [index, message] of messages.entries()) {
+      if (index <= lastModelTurn || !ToolMessage.isInstance(message) || isBlockedToolMessage(message)) continue;
+      const text = textOf(message);
+      const decision = toolResultChecks.take(await toolResultKey(conversationId, message.tool_call_id, text))
+        ?? classify(text, HookLabel.TOOL_RESPONSE, conversationId, message.name);
+      results.push({ index, message, decision });
+    }
+    return results;
+  };
+
+  const rememberAllowed = (key: string | undefined, decision: Decision): void => {
+    if (key === undefined) return;
+    if (decision.cacheable && !decision.enforce) firewall.verdicts.set(key, false);
+    void decision.observed?.then((completed) => {
+      if (completed) firewall.verdicts.set(key, false);
+    });
   };
 
   return createMiddleware({
@@ -431,7 +441,7 @@ export function createDeepAgentsMiddleware(firewall: Firewall, options: DeepAgen
         if (!queued) await decision;
         notifications.push({ index, key, decision });
       }
-      const toolResults = queued ? unverifiedToolResults(request.messages, conversationId) : [];
+      const toolResults = queued ? await unverifiedToolResults(request.messages, conversationId) : [];
       const history = request.state.messages;
       const lastUserIndex = lastIndexWhere(history, (message) => HumanMessage.isInstance(message));
       const blockedCount = history.slice(lastUserIndex + 1).filter(isBlockedToolMessage).length;
@@ -447,18 +457,12 @@ export function createDeepAgentsMiddleware(firewall: Firewall, options: DeepAgen
       running?.catch(() => undefined);
       const inputDecision = checksInput ? await classify(textOf(latestUser), HookLabel.USER_INPUT, conversationId) : undefined;
       if (inputDecision?.enforce) return new AIMessage(SAFE_OUTPUT_MESSAGE);
-      if (inputKey !== undefined && inputDecision !== undefined && (inputDecision.cacheable || inputDecision.observed !== undefined)) {
-        firewall.verdicts.set(inputKey, false);
-      }
+      if (inputDecision !== undefined) rememberAllowed(inputKey, inputDecision);
       let changed = false;
       for (const { index, key, decision } of notifications) {
         const verdict = await decision;
         if (key !== undefined && verdict.cacheable) firewall.verdicts.set(key, verdict.enforce);
-        if (key !== undefined) {
-          void verdict.observed?.then((completed) => {
-            if (completed) firewall.verdicts.set(key, false);
-          });
-        }
+        rememberAllowed(key, verdict);
         if (verdict.enforce) {
           const message = request.messages[index]!;
           messages[index] = new HumanMessage({ content: SAFE_TOOL_MESSAGE, ...(message.id === undefined ? {} : { id: message.id }) });
@@ -507,7 +511,7 @@ export function createDeepAgentsMiddleware(firewall: Firewall, options: DeepAgen
       if (!queued) return undefined;
       const conversationId = nativeThreadId(runtime, undefined, undefined, ensureConfig());
       const replacements: ToolMessage[] = [];
-      for (const { message, decision } of unverifiedToolResults((state as { messages: BaseMessage[] }).messages, conversationId)) {
+      for (const { message, decision } of await unverifiedToolResults((state as { messages: BaseMessage[] }).messages, conversationId)) {
         if ((await decision).enforce && message.id !== undefined) {
           replacements.push(blockedToolMessage(message.tool_call_id, message.name, message.id));
         }
@@ -532,8 +536,8 @@ export function createDeepAgentsMiddleware(firewall: Firewall, options: DeepAgen
         return decision.mode === "block" ? safe() : stripAllowedMarker(result);
       }
       const decision = classify(resultText, HookLabel.TOOL_RESPONSE, conversationId, request.toolCall.name);
-      if (queued && request.toolCall.id) {
-        toolResultChecks.set(toolResultKey(conversationId, request.toolCall.id), decision);
+      if (queued && request.toolCall.id && ToolMessage.isInstance(result)) {
+        toolResultChecks.set(await toolResultKey(conversationId, request.toolCall.id, resultText), decision);
         return stripAllowedMarker(result);
       }
       if ((await decision).enforce) {

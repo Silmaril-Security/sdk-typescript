@@ -805,15 +805,19 @@ already arrived is thrown at the next callback, including the next streamed
 token, and at every later boundary until the run ends. Callbacks cannot cancel
 a model call, so a late block discards its output.
 
-`protectLangChainRunnable()` streams hold every chunk until the checks started
-so far have passed, while the model keeps generating. A bare handler, and
+`protectLangChainRunnable()` streams hold every chunk until the model start
+and every check started so far have passed, while the model keeps generating.
+Once 1,024 chunks are held, the stream stops reading from the model until those
+checks finish, so a slow check never grows memory without bound. A bare handler, and
 `streamEvents()` consumers, can see tokens before a pending verdict arrives,
 so use the runnable wrapper when streamed output must wait for it.
 
 The `Firewall` client remembers each allowed user message by thread ID and
 message ID, so later model calls in that conversation do not classify the same
-message again, even across separate invocations of a protected runnable. A
-message without an ID is classified on every model call.
+message again, even across separate invocations of a protected runnable. Only
+a completed classification is remembered, so a check that fails or is dropped
+runs again on the next model call. A message without an ID is classified on
+every model call.
 In Shadow and Warn every check runs in the background and nothing is joined,
 unless `failOpen: false` requires each classification to succeed. The LangChain run ID is sent as
 `metadata.langgraph.run_id`; every classification gets a distinct
@@ -906,7 +910,8 @@ emitted streaming text cannot be recalled.
 
 Set `silmaril: { parallel: true }` to classify user input and tool results
 while the next model call runs. A blocked input replaces the response without
-waiting for the model. A tool result returns to the agent at once, and its
+waiting for the model. A tool result that is a plain `ToolMessage` returns to
+the agent at once, and its
 check is joined when the next model call ends, or when the run ends if the
 tool returned directly. When that check blocks, the middleware replaces the
 result in agent state with the safe tool message, discards the model response
@@ -914,10 +919,13 @@ and runs the model again on the safe history, so the agent sees what it would
 have seen without `parallel`. Late denials count toward `maxBlockedAttempts`.
 Tool calls and model output always wait for their verdict, and the input check
 waits again once `maxBlockedAttempts` is reached. A resumed run checks any tool
-result whose verdict was never joined before the model call uses it.
+result whose verdict was never joined before the model call uses it. A tool
+that returns a `Command` is still checked before its state update is applied,
+because that update can change more than the message list.
 
 The `Firewall` client remembers each allowed user message by thread ID and
-message ID, so later model calls in that conversation do not classify it again. Shadow and
+message ID, so later model calls in that conversation do not classify it again.
+Only a completed classification is remembered. Shadow and
 Warn classify in the background unless `failOpen` is `false`. LangGraph
 `messages` streams can show tokens from a model call whose response is later
 discarded.

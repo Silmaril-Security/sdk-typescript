@@ -34,6 +34,11 @@ export class Remembered<V> {
   }
 }
 
+export async function digest(text: string): Promise<string> {
+  const bytes = await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
 /** Identify a message's verdict by thread, message ID, content digest and local mode. */
 export async function verdictKey(
   message: KeyedMessage,
@@ -42,10 +47,7 @@ export async function verdictKey(
 ): Promise<string | undefined> {
   if (!threadId || !message.id) return undefined;
   try {
-    const payload = JSON.stringify([message.content, message.additional_kwargs]);
-    const digest = await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(payload));
-    const hash = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
-    return JSON.stringify([threadId, message.id, hash, mode]);
+    return JSON.stringify([threadId, message.id, await digest(JSON.stringify([message.content, message.additional_kwargs])), mode]);
   } catch {
     // Unserializable messages or unavailable hashing always receive a fresh check.
     return undefined;

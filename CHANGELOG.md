@@ -7,12 +7,15 @@
   the run ends, and replaces a blocked result in agent state before running the
   model again on the safe history. A resumed run checks tool results whose
   verdict was never joined, and late denials count toward `maxBlockedAttempts`.
+  Tools that return a `Command` keep their check before the update applies.
 - The `Firewall` client remembers allowed user messages and async-subagent
   notification verdicts by thread ID, message ID, content and mode. The Deep
   Agents middleware and LangChain adapters share that memory, so later model
-  calls do not classify the same message again.
-- `protectLangChainRunnable()` streams withhold chunks until every check started
-  so far has passed.
+  calls do not classify the same message again. Only completed
+  classifications are remembered, so a failed or dropped check runs again.
+- `protectLangChainRunnable()` streams withhold chunks until the model start
+  and every check started so far have passed, and stop reading from the model
+  while 1,024 chunks are held.
 - Shadow and Warn classify in the background in the Vercel AI SDK middleware,
   the LangChain handler and the Deep Agents middleware. The Vercel middleware
   gains `failOpen`, and `failOpen: false` keeps those checks inline so

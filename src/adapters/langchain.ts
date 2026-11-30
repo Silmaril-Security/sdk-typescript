@@ -36,7 +36,9 @@ import { rejectConversationOptions, RunThreadIdentity, validThreadId } from "./t
 import { verdictKey, type KeyedMessage } from "../verdicts.js";
 
 const handlerCleanups = new WeakMap<object, () => void>();
-const handlerVerdicts = new WeakMap<object, Deferred>();
+const handlerHolds = new WeakMap<object, Deferred>();
+const HOLD = "invocation";
+const MAX_WITHHELD_CHUNKS = 1024;
 
 const USER_ROLES: ReadonlySet<string> = new Set(["human", "user"]);
 const DEFERRED_LABELS: ReadonlySet<HookLabel> = new Set([
@@ -103,6 +105,7 @@ export async function createLangChainHandler(
 async function buildLangChainHandler(
   firewall: Firewall, options: LangChainAdapterOptions,
   boundIdentity?: { threadId: string | undefined },
+  hold?: Deferred,
 ): Promise<BaseCallbackHandler> {
   rejectConversationOptions(options);
   const { ensureConfig } = await import("@langchain/core/runnables");
@@ -210,6 +213,12 @@ async function buildLangChainHandler(
 
   const settle = (runId: string): Promise<void> => deferred.join(threads.root(runId));
 
+  const holdModelStart = (): (() => void) => {
+    let started = (): void => undefined;
+    hold?.add(HOLD, new Promise<void>((resolve) => { started = resolve; }));
+    return started;
+  };
+
   const settleRoot = async (runId: string): Promise<void> => {
     if (threads.root(runId) === runId) {
       await settle(runId);
@@ -246,13 +255,15 @@ async function buildLangChainHandler(
         void firewall.observe(text, request).then((result) => {
           if (result !== undefined) {
             report(result, text, hook, runId, toolName);
+            onAllowed?.();
           }
         });
-        onAllowed?.();
       } else if (!parallel) {
         await check();
       } else if (DEFERRED_LABELS.has(hook)) {
-        deferred.add(threads.root(runId), firewall.pending.submit(check, conversation));
+        const verdict = firewall.pending.submit(check, conversation);
+        deferred.add(threads.root(runId), verdict);
+        hold?.add(HOLD, verdict);
       } else {
         await settle(runId);
         await firewall.pending.submit(check, conversation);
@@ -303,7 +314,7 @@ async function buildLangChainHandler(
     override async handleAgentAction(): Promise<void> {}
     override async handleAgentEnd(): Promise<void> {}
     override async handleLLMNewToken(_token: string, _idx: unknown, runId: string): Promise<Run> {
-      checkLanded(runId);
+      if (hold === undefined) checkLanded(runId);
       return this.getRunById(runId) ?? this._createRunForLLMStart(serialized(undefined, "llm"), [], runId);
     }
 
@@ -357,6 +368,18 @@ async function buildLangChainHandler(
       llm: unknown, messages: unknown, runId: string, parentRunId?: string,
       extraParams?: Record<string, unknown>, tags?: string[], metadata?: Record<string, unknown>,
     ): Promise<Run> {
+      const started = holdModelStart();
+      try {
+        return await this.startChatModel(llm, messages, runId, parentRunId, extraParams, tags, metadata);
+      } finally {
+        started();
+      }
+    }
+
+    private async startChatModel(
+      llm: unknown, messages: unknown, runId: string, parentRunId?: string,
+      extraParams?: Record<string, unknown>, tags?: string[], metadata?: Record<string, unknown>,
+    ): Promise<Run> {
       const batches = messages as ReadonlyArray<ReadonlyArray<LangChainDucktypedMessage>>;
       const run = this.getRunById(runId) ?? this._createRunForChatModelStart(
         serialized(llm, "chat_model"), messages as Parameters<BaseTracerType["_createRunForChatModelStart"]>[1], runId,
@@ -379,14 +402,19 @@ async function buildLangChainHandler(
       llm: unknown, prompts: string[], runId: string, parentRunId?: string,
       extraParams?: Record<string, unknown>, tags?: string[], metadata?: Record<string, unknown>,
     ): Promise<Run> {
-      const run = this.getRunById(runId) ?? this._createRunForLLMStart(
-        serialized(llm, "llm"), prompts, runId, parentRunId, extraParams, tags, metadata,
-      );
-      if (enabledHooks.has(FirewallHook.LLM_START)) {
-        const text = extractTextFromPrompts(prompts);
-        if (text) await classify(text, FIREWALL_HOOK_TO_LABEL[FirewallHook.LLM_START], runId);
+      const started = holdModelStart();
+      try {
+        const run = this.getRunById(runId) ?? this._createRunForLLMStart(
+          serialized(llm, "llm"), prompts, runId, parentRunId, extraParams, tags, metadata,
+        );
+        if (enabledHooks.has(FirewallHook.LLM_START)) {
+          const text = extractTextFromPrompts(prompts);
+          if (text) await classify(text, FIREWALL_HOOK_TO_LABEL[FirewallHook.LLM_START], runId);
+        }
+        return run;
+      } finally {
+        started();
       }
-      return run;
     }
 
     override async handleToolStart(
@@ -504,12 +532,12 @@ async function buildLangChainHandler(
     handler.finishRun(runId);
   };
   handlerCleanups.set(handler, () => handler.finishAll());
-  handlerVerdicts.set(handler, deferred);
+  if (hold !== undefined) handlerHolds.set(handler, hold);
   return handler;
 }
 
-/** Release chunks only once every verdict started so far has passed, pulling upstream meanwhile. */
-async function* withheld<T>(upstream: AsyncIterable<T>, verdicts: readonly Deferred[]): AsyncGenerator<T> {
+/** Release chunks only once every model start and verdict of the invocation has passed, pulling upstream meanwhile. */
+async function* withheld<T>(upstream: AsyncIterable<T>, holds: readonly Deferred[]): AsyncGenerator<T> {
   const iterator = upstream[Symbol.asyncIterator]();
   const buffer: T[] = [];
   const pull = (): Promise<IteratorResult<T>> => {
@@ -522,12 +550,16 @@ async function* withheld<T>(upstream: AsyncIterable<T>, verdicts: readonly Defer
     for (;;) {
       let step: IteratorResult<T> | undefined;
       if (buffer.length > 0) {
-        for (const verdict of verdicts) verdict.checkAll();
-        if (verdicts.every((verdict) => verdict.idle())) {
+        for (const hold of holds) hold.check(HOLD);
+        if (holds.every((hold) => hold.idle())) {
           yield* buffer.splice(0);
           continue;
         }
-        step = await Promise.race([next, Promise.all(verdicts.map((verdict) => verdict.settled())).then(() => undefined)]);
+        if (buffer.length >= MAX_WITHHELD_CHUNKS) {
+          await Promise.all(holds.map((hold) => hold.settled()));
+          continue;
+        }
+        step = await Promise.race([next, Promise.all(holds.map((hold) => hold.settled())).then(() => undefined)]);
         if (step === undefined) continue;
       } else {
         step = await next;
@@ -536,7 +568,7 @@ async function* withheld<T>(upstream: AsyncIterable<T>, verdicts: readonly Defer
       buffer.push(step.value);
       next = pull();
     }
-    for (const verdict of verdicts) await verdict.joinAll();
+    for (const hold of holds) await hold.join(HOLD);
     yield* buffer;
   } finally {
     await iterator.return?.();
@@ -556,7 +588,7 @@ export async function protectLangChainRunnable<RunInput, RunOutput, CallOptions 
     const effective = ensureConfig(config);
     const handler = await buildLangChainHandler(firewall, options, {
       threadId: validThreadId(effective.configurable?.thread_id),
-    });
+    }, new Deferred());
     return { callbacks: [handler] };
   }];
   // Upstream withConfig/withRetry reconstruct a binding without its factories.
@@ -575,7 +607,7 @@ export async function protectLangChainRunnable<RunInput, RunOutput, CallOptions 
       const config = await scoped._mergeConfig(...configs);
       return {
         config,
-        verdicts: created.flatMap((handler) => handlerVerdicts.get(handler) ?? []),
+        holds: created.flatMap((handler) => handlerHolds.get(handler) ?? []),
         dispose: () => { for (const handler of created) handlerCleanups.get(handler)?.(); },
       };
     }
@@ -588,7 +620,7 @@ export async function protectLangChainRunnable<RunInput, RunOutput, CallOptions 
       let upstream;
       try { upstream = await this.bound.stream(input, scoped.config); } catch (error) { scoped.dispose(); throw error; }
       const managed = async function* () {
-        try { yield* withheld(upstream, scoped.verdicts); } finally { scoped.dispose(); }
+        try { yield* withheld(upstream, scoped.holds); } finally { scoped.dispose(); }
       };
       return IterableReadableStream.fromAsyncGenerator(managed());
     }

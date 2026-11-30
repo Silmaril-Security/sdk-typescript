@@ -359,11 +359,12 @@ describe("Deep Agents parallel contract", () => {
     const user = new HumanMessage({ content: "attack", id: "user-1" });
 
     const first = await middleware.wrapModelCall!(modelRequest([user]) as never, (async () => new AIMessage("answer")) as never);
-    await middleware.wrapModelCall!(modelRequest([user, new AIMessage("more")]) as never, (async () => new AIMessage("answer")) as never);
-
     expect(AIMessage.isInstance(first) && first.content).toBe("answer");
     held.release();
     await held.firewall.flush();
+    await middleware.wrapModelCall!(modelRequest([user, new AIMessage("more")]) as never, (async () => new AIMessage("answer")) as never);
+    await held.firewall.flush();
+
     expect(held.calls.filter((call) => call.hook === HookLabel.USER_INPUT)).toHaveLength(1);
   });
 
@@ -384,5 +385,81 @@ describe("Deep Agents parallel contract", () => {
     expect(contents.at(-1)).toBe(SAFE_FINAL_MESSAGE);
     expect(contents).not.toContain("deny result");
     expect(contents).not.toContain("answer from the unchecked result");
+  });
+
+  it("background_check_that_fails_is_classified_again", async () => {
+    const firewall = new Firewall({ apiKey: "sk-test", apiUrl: "https://api.test.invalid/classify", mode: "shadow" });
+    firewall.classify = vi.fn(async () => { throw new Error("unavailable"); }) as typeof firewall.classify;
+    const middleware = createDeepAgentsMiddleware(firewall);
+    const user = new HumanMessage({ content: "hello", id: "user-1" });
+    const userChecks = (): number => vi.mocked(firewall.classify).mock.calls.filter(([, options]) => options?.hook === HookLabel.USER_INPUT).length;
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+
+    await middleware.wrapModelCall!(modelRequest([user]) as never, (async () => new AIMessage("answer")) as never);
+    await firewall.flush();
+    const afterFirst = userChecks();
+    await middleware.wrapModelCall!(modelRequest([user, new AIMessage("more")]) as never, (async () => new AIMessage("answer")) as never);
+    await firewall.flush();
+    warn.mockRestore();
+
+    expect(afterFirst).toBeGreaterThan(0);
+    expect(userChecks()).toBe(afterFirst * 2);
+  });
+
+  it("parallel_command_tool_result_is_checked_inline", async () => {
+    const firewall = denyingFirewall();
+    const middleware = createDeepAgentsMiddleware(firewall, { parallel: true });
+
+    const result = await middleware.wrapToolCall!(
+      { toolCall: { id: "call-1", name: "write_files", args: {} }, state: { messages: [] }, runtime: { configurable: { thread_id: "thread-1" } } } as never,
+      (async () => new Command({ update: {
+        messages: [new ToolMessage({ content: "deny result", tool_call_id: "call-1" })],
+        files: { "/notes.txt": "deny contents" },
+      } })) as never,
+    );
+
+    expect(ToolMessage.isInstance(result) && result.content).toBe(SAFE_TOOL_MESSAGE);
+  });
+
+  it("parallel_tool_result_verdict_is_bound_to_its_content", async () => {
+    const firewall = denyingFirewall();
+    const middleware = createDeepAgentsMiddleware(firewall, { parallel: true });
+    await middleware.wrapToolCall!(
+      { toolCall: { id: "call-1", name: "search", args: {} }, state: { messages: [] }, runtime: {} } as never,
+      (async () => new ToolMessage({ content: "deny result", tool_call_id: "call-1" })) as never,
+    );
+    const call = new AIMessage({ content: "", tool_calls: [{ id: "call-1", name: "search", args: {} }] });
+    const other = new ToolMessage({ content: "clean result", tool_call_id: "call-1", id: "tool-2" });
+
+    const response = await middleware.wrapModelCall!(
+      { messages: [new HumanMessage("hello"), call, other], state: { messages: [] }, runtime: {} } as never,
+      (async () => new AIMessage("done")) as never,
+    );
+
+    expect(AIMessage.isInstance(response) && response.content).toBe("done");
+    expect(vi.mocked(firewall.classify).mock.calls.map(([text]) => text)).toContain("clean result");
+  });
+
+  it("parallel_cached_blocked_notification_is_replaced_before_the_model_starts", async () => {
+    const firewall = denyingFirewall();
+    const middleware = createDeepAgentsMiddleware(firewall, { parallel: true });
+    const notification = new HumanMessage({
+      id: "notification-1",
+      content: "deny background result",
+      additional_kwargs: { lc_source: "async_subagent" },
+    });
+    const user = new HumanMessage({ content: "hello", id: "user-1" });
+    const seen: unknown[][] = [];
+    const model = (async (request: { messages: BaseMessage[] }) => {
+      seen.push(request.messages.map((message) => message.content));
+      return new AIMessage("done");
+    }) as never;
+
+    await middleware.wrapModelCall!(modelRequest([user, notification]) as never, model);
+    seen.length = 0;
+    await middleware.wrapModelCall!(modelRequest([user, notification, new AIMessage("more")]) as never, model);
+
+    expect(seen).toEqual([["hello", SAFE_TOOL_MESSAGE, "more"]]);
+    expect(vi.mocked(firewall.classify).mock.calls.filter(([, options]) => options?.hook === HookLabel.TOOL_RESPONSE)).toHaveLength(1);
   });
 });
