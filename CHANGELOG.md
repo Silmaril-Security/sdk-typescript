@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.11.4
+
+- Cancel the Node HTTP example on premature response closure.
+
 ## 0.11.3
 
 - Reject `protect()` with the caller's abort reason when the operation or output
