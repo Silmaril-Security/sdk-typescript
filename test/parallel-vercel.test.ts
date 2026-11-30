@@ -154,3 +154,36 @@ describe.each<[string, Create]>([
     await cancellation;
   });
 });
+
+describe.each<[string, Create]>([
+  ["v3", createMiddleware as Create],
+  ["v4", createMiddlewareV4 as Create],
+])("Vercel %s middleware in Shadow and Warn", (_name, create) => {
+  it.each(["shadow", "warn"] as const)("shadow_classifies_in_background (%s)", async (mode) => {
+    const held = heldFirewall(["MALICIOUS"]);
+    const events: string[] = [];
+    const middleware = create(held.firewall, { mode, scanOutput: false, onClassify: (event) => events.push(event.hook) });
+
+    const result = await middleware.wrapGenerate({
+      params: { prompt: PROMPT },
+      doGenerate: async () => ({ content: [{ type: "text", text: "answer" }] }),
+    } as never);
+
+    expect(result).toMatchObject({ content: [{ type: "text", text: "answer" }] });
+    expect(events).toEqual([]);
+    held.release();
+    await held.firewall.flush();
+    expect(events).toEqual([HookLabel.USER_INPUT]);
+  });
+
+  it("keeps Shadow inline when failures must surface", async () => {
+    const held = heldFirewall();
+    held.firewall.classify = vi.fn(async () => { throw new Error("unavailable"); }) as typeof held.firewall.classify;
+    const middleware = create(held.firewall, { mode: "shadow", failOpen: false, scanOutput: false });
+
+    await expect(middleware.wrapGenerate({
+      params: { prompt: PROMPT },
+      doGenerate: async () => ({ content: [{ type: "text", text: "answer" }] }),
+    } as never)).rejects.toThrow("unavailable");
+  });
+});

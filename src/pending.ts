@@ -242,6 +242,25 @@ export class Deferred {
     }
   }
 
+  /** True when every verdict in every scope has passed. */
+  idle(): boolean {
+    return [...this.scopes.values()].every((verdicts) => verdicts.every((verdict) => verdict.passed));
+  }
+
+  /** Throw the first failure that has landed in any scope. */
+  checkAll(): void {
+    for (const scope of this.scopes.keys()) this.check(scope);
+  }
+
+  /** Resolve once every verdict known now has settled, whether it passed or failed. */
+  async settled(): Promise<void> {
+    await Promise.allSettled([...this.scopes.values()].flat().map((verdict) => verdict.promise));
+  }
+
+  async joinAll(): Promise<void> {
+    for (const scope of [...this.scopes.keys()]) await this.join(scope);
+  }
+
   /** Forget a scope once its execution has ended. */
   drop(scope: string): void {
     this.scopes.delete(scope);

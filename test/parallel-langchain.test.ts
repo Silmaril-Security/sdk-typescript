@@ -209,3 +209,56 @@ describe("LangChain adapter in shadow mode", () => {
     expect(held.calls).toHaveLength(2);
   });
 });
+
+describe("LangChain parallel contract", () => {
+  it("runnable_stream_withholds_chunks_until_verdict", async () => {
+    const held = heldFirewall();
+    const model = await protectLangChainRunnable(
+      held.firewall, new FakeListChatModel({ responses: ["done"] }), { parallel: true },
+    );
+    const received: string[] = [];
+
+    const streamed = (async () => {
+      for await (const chunk of await model.stream("question")) received.push(String(chunk.content));
+    })();
+    await held.started;
+    await settleQueue();
+    await settleQueue();
+    expect(received).toEqual([]);
+    held.release();
+    await streamed;
+
+    expect(received.join("")).toBe("done");
+  });
+
+  it("runnable_stream_releases_nothing_for_a_blocked_input", async () => {
+    const held = heldFirewall(["MALICIOUS"]);
+    const model = await protectLangChainRunnable(
+      held.firewall, new FakeListChatModel({ responses: ["leaked"] }), { parallel: true },
+    );
+    const received: string[] = [];
+
+    const streamed = (async () => {
+      for await (const chunk of await model.stream("attack")) received.push(String(chunk.content));
+    })();
+    await held.started;
+    held.release();
+
+    await expect(streamed).rejects.toBeInstanceOf(FirewallBlockedException);
+    expect(received).toEqual([]);
+  });
+
+  it("shadow_classifies_in_background", async () => {
+    for (const mode of ["shadow", "warn"] as const) {
+      const held = heldFirewall(["MALICIOUS"], { mode });
+      const handler = await handlerFor(held);
+
+      await handler.handleChatModelStart({}, USER, "model");
+      await handler.handleLLMEnd(ANSWER, "model");
+      expect(held.calls.map((call) => call.hook)).toEqual([HookLabel.USER_INPUT, HookLabel.LLM_OUTPUT]);
+
+      held.release();
+      await held.firewall.flush();
+    }
+  });
+});

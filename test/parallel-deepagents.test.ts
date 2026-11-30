@@ -1,13 +1,17 @@
 // Copyright (c) 2024-2026 Silmaril Security Inc. All rights reserved.
 
-import { AIMessage, HumanMessage, ToolMessage } from "@langchain/core/messages";
+import { AIMessage, HumanMessage, ToolMessage, type BaseMessage } from "@langchain/core/messages";
+import { fakeModel } from "@langchain/core/testing";
+import { tool } from "@langchain/core/tools";
+import { Command } from "@langchain/langgraph";
 import { describe, expect, it, vi } from "vitest";
+import { z } from "zod";
 
-import { HookLabel } from "../src/index.js";
+import { Firewall, HookLabel } from "../src/index.js";
 import {
-  SAFE_FINAL_MESSAGE, SAFE_OUTPUT_MESSAGE, createDeepAgentsMiddleware,
+  SAFE_FINAL_MESSAGE, SAFE_OUTPUT_MESSAGE, SAFE_TOOL_MESSAGE, createDeepAgentsMiddleware, createProtectedDeepAgent,
 } from "../src/adapters/deepagents.js";
-import { gatedFirewall, heldFirewall } from "./held.js";
+import { gatedFirewall, heldFirewall, settleQueue } from "./held.js";
 
 function modelRequest(messages: unknown[]) {
   return {
@@ -145,5 +149,200 @@ describe("Deep Agents middleware in shadow mode", () => {
     held.release();
     await held.firewall.flush();
     expect(events).toEqual([HookLabel.USER_INPUT, HookLabel.LLM_OUTPUT]);
+  });
+});
+
+function denyingFirewall() {
+  const firewall = new Firewall({ apiKey: "sk-test", apiUrl: "https://api.test.invalid/classify" });
+  firewall.classify = vi.fn(async (text) => ({
+    prediction: text.includes("deny") ? "MALICIOUS" : "BENIGN",
+    score: text.includes("deny") ? 0.9 : 0.1,
+    threshold: 0.5,
+    mode: "block",
+  })) as typeof firewall.classify;
+  return firewall;
+}
+
+function hooksOf(firewall: Firewall): Array<HookLabel | undefined> {
+  return vi.mocked(firewall.classify).mock.calls.map(([, options]) => options?.hook);
+}
+
+describe("Deep Agents parallel contract", () => {
+  it("parallel_input_block_before_model_finishes", async () => {
+    const held = heldFirewall(["MALICIOUS"]);
+    held.release();
+    const middleware = createDeepAgentsMiddleware(held.firewall, { parallel: true });
+    const model = vi.fn(() => new Promise<AIMessage>(() => undefined));
+
+    const response = await middleware.wrapModelCall!(modelRequest([new HumanMessage("attack")]) as never, model as never);
+
+    expect(AIMessage.isInstance(response) && response.content).toBe(SAFE_OUTPUT_MESSAGE);
+    expect(model).toHaveBeenCalledOnce();
+  });
+
+  it("parallel_input_block_after_model_finishes", async () => {
+    const held = heldFirewall(["MALICIOUS"]);
+    const middleware = createDeepAgentsMiddleware(held.firewall, { parallel: true });
+    let finished = false;
+
+    const pending = middleware.wrapModelCall!(modelRequest([new HumanMessage("attack")]) as never, (async () => {
+      finished = true;
+      return new AIMessage("leak");
+    }) as never);
+    await held.started;
+    await settleQueue();
+    expect(finished).toBe(true);
+    held.release();
+
+    const response = await pending;
+    expect(AIMessage.isInstance(response) && response.content).toBe(SAFE_OUTPUT_MESSAGE);
+    expect(held.calls.map((call) => call.hook)).toEqual([HookLabel.USER_INPUT]);
+  });
+
+  it("parallel_tool_response_block_replaces_state_and_reruns_model", async () => {
+    const firewall = denyingFirewall();
+    const search = tool(async () => "deny result", { name: "search", description: "Search", schema: z.object({ query: z.string() }) });
+    const model = fakeModel()
+      .respondWithTools([{ name: "search", args: { query: "safe" }, id: "call-1" }])
+      .respond(new AIMessage("answer from the unchecked result"))
+      .respond(new AIMessage("done"));
+    const agent = createProtectedDeepAgent(firewall, { model, tools: [search], silmaril: { parallel: true } });
+
+    const output = await agent.invoke({ messages: [new HumanMessage("hello")] }, { configurable: { thread_id: "thread-1" } });
+
+    const contents = output.messages.map((message: BaseMessage) => message.content);
+    expect(output.messages.filter(ToolMessage.isInstance).map((message: ToolMessage) => message.content)).toEqual([SAFE_TOOL_MESSAGE]);
+    expect(contents).not.toContain("deny result");
+    expect(contents).not.toContain("answer from the unchecked result");
+    expect(contents.at(-1)).toBe("done");
+    expect(model.calls.at(-1)?.messages.filter(ToolMessage.isInstance).map((message: ToolMessage) => message.content))
+      .toEqual([SAFE_TOOL_MESSAGE]);
+    expect(hooksOf(firewall)).toContain(HookLabel.TOOL_RESPONSE);
+  });
+
+  it("parallel_tool_response_resume_rechecks_unverified_result", async () => {
+    const firewall = denyingFirewall();
+    const middleware = createDeepAgentsMiddleware(firewall, { parallel: true });
+    const user = new HumanMessage({ content: "hello", id: "user-1" });
+    const call = new AIMessage({ content: "", id: "ai-1", tool_calls: [{ id: "call-1", name: "search", args: {} }] });
+    const result = new ToolMessage({ content: "deny result", tool_call_id: "call-1", name: "search", id: "tool-1" });
+    const seen: unknown[] = [];
+
+    const response = await middleware.wrapModelCall!(modelRequest([user, call, result]) as never, (async (request: { messages: BaseMessage[] }) => {
+      seen.push(request.messages.at(-1)?.content);
+      return new AIMessage({ content: "done", id: `answer-${seen.length}` });
+    }) as never);
+
+    expect(response).toBeInstanceOf(Command);
+    const update = (response as Command).update as { messages: BaseMessage[] };
+    expect(update.messages.map((message) => [message.id, message.content])).toEqual([["tool-1", SAFE_TOOL_MESSAGE]]);
+    expect(seen.at(-1)).toBe(SAFE_TOOL_MESSAGE);
+    expect(hooksOf(firewall)).toEqual([HookLabel.TOOL_RESPONSE, HookLabel.USER_INPUT, HookLabel.LLM_OUTPUT]);
+  });
+
+  it("parallel_tool_response_joins_at_run_end", async () => {
+    const firewall = denyingFirewall();
+    const search = tool(async () => "deny result", {
+      name: "search", description: "Search", schema: z.object({ query: z.string() }), returnDirect: true,
+    });
+    const model = fakeModel().respondWithTools([{ name: "search", args: { query: "safe" }, id: "call-1" }]);
+    const agent = createProtectedDeepAgent(firewall, { model, tools: [search], silmaril: { parallel: true } });
+
+    const output = await agent.invoke({ messages: [new HumanMessage("hello")] }, { configurable: { thread_id: "thread-1" } });
+
+    expect(output.messages.at(-1)?.content).toBe(SAFE_TOOL_MESSAGE);
+  });
+
+  it("parallel_preserves_conversation_order", async () => {
+    const gated = gatedFirewall();
+    const middleware = createDeepAgentsMiddleware(gated.firewall, { parallel: true });
+    const runtime = { configurable: { thread_id: "conversation-1" } };
+    const call = middleware.wrapToolCall!(
+      { toolCall: { id: "call-1", name: "search", args: { query: "safe" } }, state: { messages: [] }, runtime } as never,
+      (async () => new ToolMessage({ content: "result", tool_call_id: "call-1", id: "tool-1" })) as never,
+    );
+    await gated.arrived(1);
+    gated.calls[0]!.resolve();
+    const toolResult = await call as ToolMessage;
+    await gated.arrived(2);
+    const user = new HumanMessage({ content: "hello", id: "user-1" });
+    const ai = new AIMessage({ content: "", id: "ai-1", tool_calls: [{ id: "call-1", name: "search", args: {} }] });
+    const model = middleware.wrapModelCall!(modelRequest([user, ai, toolResult]) as never, (async () => new AIMessage("done")) as never);
+    await settleQueue();
+    expect(gated.calls).toHaveLength(2);
+    gated.calls[1]!.resolve();
+    await gated.arrived(3);
+    gated.calls[2]!.resolve();
+    await gated.arrived(4);
+    gated.calls[3]!.resolve();
+
+    expect(AIMessage.isInstance(await model)).toBe(true);
+    expect(gated.calls.map((entry) => entry.options?.hook)).toEqual([
+      HookLabel.TOOL_CALL, HookLabel.TOOL_RESPONSE, HookLabel.USER_INPUT, HookLabel.LLM_OUTPUT,
+    ]);
+  });
+
+  it("model_call_checks_only_new_messages", async () => {
+    const firewall = denyingFirewall();
+    const middleware = createDeepAgentsMiddleware(firewall, { parallel: true });
+    const user = new HumanMessage({ content: "hello", id: "user-1" });
+    const answer = (async () => new AIMessage("done")) as never;
+
+    await middleware.wrapModelCall!(modelRequest([user]) as never, answer);
+    await middleware.wrapModelCall!(modelRequest([user, new AIMessage("thinking")]) as never, answer);
+    await middleware.wrapModelCall!(modelRequest([new HumanMessage("no identity")]) as never, answer);
+    await middleware.wrapModelCall!(modelRequest([new HumanMessage("no identity")]) as never, answer);
+
+    expect(hooksOf(firewall)).toEqual([
+      HookLabel.USER_INPUT, HookLabel.LLM_OUTPUT, HookLabel.LLM_OUTPUT,
+      HookLabel.USER_INPUT, HookLabel.LLM_OUTPUT, HookLabel.USER_INPUT, HookLabel.LLM_OUTPUT,
+    ]);
+  });
+
+  it("latest_user_is_checked_after_assistant_and_tool_messages", async () => {
+    const firewall = denyingFirewall();
+    const middleware = createDeepAgentsMiddleware(firewall);
+    const call = new AIMessage({ content: "", tool_calls: [{ id: "call-1", name: "search", args: {} }] });
+    const result = new ToolMessage({ content: "result", tool_call_id: "call-1" });
+
+    const response = await middleware.wrapModelCall!(
+      modelRequest([new HumanMessage({ content: "deny", id: "user-1" }), call, result]) as never,
+      (async () => new AIMessage("leak")) as never,
+    );
+
+    expect(AIMessage.isInstance(response) && response.content).toBe(SAFE_OUTPUT_MESSAGE);
+  });
+
+  it("shadow_classifies_in_background", async () => {
+    const held = heldFirewall(["MALICIOUS"], { mode: "shadow" });
+    const middleware = createDeepAgentsMiddleware(held.firewall, { parallel: true });
+    const user = new HumanMessage({ content: "attack", id: "user-1" });
+
+    const first = await middleware.wrapModelCall!(modelRequest([user]) as never, (async () => new AIMessage("answer")) as never);
+    await middleware.wrapModelCall!(modelRequest([user, new AIMessage("more")]) as never, (async () => new AIMessage("answer")) as never);
+
+    expect(AIMessage.isInstance(first) && first.content).toBe("answer");
+    held.release();
+    await held.firewall.flush();
+    expect(held.calls.filter((call) => call.hook === HookLabel.USER_INPUT)).toHaveLength(1);
+  });
+
+  it("denial_cap_counts_late_tool_blocks", async () => {
+    const firewall = denyingFirewall();
+    const search = tool(async () => "deny result", { name: "search", description: "Search", schema: z.object({ query: z.string() }) });
+    const model = fakeModel()
+      .respondWithTools([{ name: "search", args: { query: "safe" }, id: "call-1" }])
+      .respond(new AIMessage("answer from the unchecked result"))
+      .respond(new AIMessage("unreachable"));
+    const agent = createProtectedDeepAgent(firewall, {
+      model, tools: [search], silmaril: { parallel: true, maxBlockedAttempts: 1 },
+    });
+
+    const output = await agent.invoke({ messages: [new HumanMessage("hello")] }, { configurable: { thread_id: "thread-1" } });
+
+    const contents = output.messages.map((message: BaseMessage) => message.content);
+    expect(contents.at(-1)).toBe(SAFE_FINAL_MESSAGE);
+    expect(contents).not.toContain("deny result");
+    expect(contents).not.toContain("answer from the unchecked result");
   });
 });

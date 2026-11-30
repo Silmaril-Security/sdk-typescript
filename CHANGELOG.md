@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.12.0
+
+- Make `parallel` behave the same across integrations. Deep Agents now runs
+  tool-result checks beside the next model call, joins them when that call or
+  the run ends, and replaces a blocked result in agent state before running the
+  model again on the safe history. A resumed run checks tool results whose
+  verdict was never joined, and late denials count toward `maxBlockedAttempts`.
+- Deep Agents and LangChain handlers remember allowed user messages by thread
+  ID and message ID, so later model calls do not classify the same message
+  again.
+- `protectLangChainRunnable()` streams withhold chunks until every check started
+  so far has passed.
+- Shadow and Warn classify in the background in the Vercel AI SDK middleware,
+  the LangChain handler and the Deep Agents middleware. The Vercel middleware
+  gains `failOpen`, and `failOpen: false` keeps those checks inline so
+  classification errors reach the caller.
+
 ## 0.11.4
 
 - Cancel the Node HTTP example on premature response closure.

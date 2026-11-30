@@ -227,6 +227,21 @@ describe("real LangChain and LangGraph execution", () => {
     }
   });
 
+  it("model_call_checks_only_new_messages", async () => {
+    const { firewall, calls } = recordingFirewall();
+    const handler = await createLangChainHandler(firewall, { parallel: true });
+    const model = echoModel();
+    const graph = new StateGraph(MessagesAnnotation)
+      .addNode("first", async (state) => ({ messages: [await model.invoke(state.messages)] }))
+      .addNode("second", async (state) => ({ messages: [await model.invoke(state.messages)] }))
+      .addEdge(START, "first").addEdge("first", "second").addEdge("second", END)
+      .compile();
+
+    await graph.invoke({ messages: [new HumanMessage("question")] }, { configurable: { thread_id: "conversation-1" }, callbacks: [handler] });
+
+    expect(calls.map((call) => call.hook)).toEqual([HookLabel.USER_INPUT, HookLabel.LLM_OUTPUT, HookLabel.LLM_OUTPUT]);
+  });
+
   it("keeps native conversation identity through checkpoint interrupt and resume", async () => {
     const { firewall, calls } = recordingFirewall();
     const handler = await createLangChainHandler(firewall, { hooks: ALL_HOOKS });
@@ -242,7 +257,7 @@ describe("real LangChain and LangGraph execution", () => {
     const first = calls.length;
     expect(first).toBe(2);
     await graph.invoke(new Command({ resume: true }), config);
-    expect(calls.length).toBe(4);
+    expect(calls.slice(first).map((call) => call.hook)).toEqual([HookLabel.LLM_OUTPUT]);
     expect(calls.every((call) => call.conversationId === "resumed-thread")).toBe(true);
   });
 

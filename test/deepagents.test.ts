@@ -296,6 +296,7 @@ describe("Deep Agents middleware", () => {
     const request = { messages: [new HumanMessage("deny input")], state: { messages: [] }, runtime: {} };
     const output = await middleware.wrapModelCall!(request as never, async () => new AIMessage("deny output"));
     expect(AIMessage.isInstance(output) && output.content).toBe("deny output");
+    await firewall.flush();
     expect(events).toEqual(["warn", "warn"]);
   });
 });

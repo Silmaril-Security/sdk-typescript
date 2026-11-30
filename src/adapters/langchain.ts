@@ -33,8 +33,10 @@ import {
 } from "../utils/extract.js";
 
 import { rejectConversationOptions, RunThreadIdentity, validThreadId } from "./thread-identity.js";
+import { Remembered, verdictKey, type KeyedMessage } from "./verdict-cache.js";
 
 const handlerCleanups = new WeakMap<object, () => void>();
+const handlerVerdicts = new WeakMap<object, Deferred>();
 
 const USER_ROLES: ReadonlySet<string> = new Set(["human", "user"]);
 const DEFERRED_LABELS: ReadonlySet<HookLabel> = new Set([
@@ -42,7 +44,7 @@ const DEFERRED_LABELS: ReadonlySet<HookLabel> = new Set([
   HookLabel.TOOL_RESPONSE,
 ]);
 
-interface LangChainDucktypedMessage {
+interface LangChainDucktypedMessage extends KeyedMessage {
   role?: string;
   type?: string;
   getType?: () => string;
@@ -107,6 +109,7 @@ async function buildLangChainHandler(
   const threads = new RunThreadIdentity(boundIdentity, () => ensureConfig());
   const { BaseTracer } = await import("@langchain/core/tracers/base");
   const deferred = new Deferred();
+  const allowedInputs = new Remembered<true>();
   const dropScope = (runId: string): void => {
     if (threads.root(runId) === runId) {
       deferred.drop(runId);
@@ -147,7 +150,7 @@ async function buildLangChainHandler(
   };
 
   const parallel = options.parallel ?? false;
-  const background = requestedMode === "shadow" && failOpen;
+  const background = (requestedMode === "shadow" || requestedMode === "warn") && failOpen;
 
   const report = (
     result: BlockResult,
@@ -188,7 +191,7 @@ async function buildLangChainHandler(
     runId: string,
     request: ClassifyOptions,
     toolName?: string,
-  ): Promise<void> => {
+  ): Promise<boolean> => {
     let result: BlockResult;
     try {
       result = await firewall.classify(text, request);
@@ -200,9 +203,10 @@ async function buildLangChainHandler(
         throw err;
       }
       logger("classification failed, allowing prompt through", err);
-      return;
+      return false;
     }
     report(result, text, hookLabel, runId, toolName);
+    return true;
   };
 
   const settle = (runId: string): Promise<void> => deferred.join(threads.root(runId));
@@ -222,7 +226,9 @@ async function buildLangChainHandler(
     }
   };
 
-  const classify = async (text: string, hook: HookLabel, runId: string, toolName?: string): Promise<void> => {
+  const classify = async (
+    text: string, hook: HookLabel, runId: string, toolName?: string, onAllowed?: () => void,
+  ): Promise<void> => {
     const request: ClassifyOptions = {
       hook,
       metadata: {
@@ -233,7 +239,9 @@ async function buildLangChainHandler(
       ...(toolName !== undefined ? { toolName } : {}),
     };
     const conversation = conversationId(request.metadata);
-    const check = (): Promise<void> => classifyEvent(text, hook, runId, request, toolName);
+    const check = async (): Promise<void> => {
+      if (await classifyEvent(text, hook, runId, request, toolName)) onAllowed?.();
+    };
     try {
       if (background) {
         void firewall.observe(text, request).then((result) => {
@@ -241,6 +249,7 @@ async function buildLangChainHandler(
             report(result, text, hook, runId, toolName);
           }
         });
+        onAllowed?.();
       } else if (!parallel) {
         await check();
       } else if (DEFERRED_LABELS.has(hook)) {
@@ -357,7 +366,12 @@ async function buildLangChainHandler(
       if (enabledHooks.has(FirewallHook.CHAT_MODEL_START)) {
         const lastUser = findLastUserMessage(batches.flat());
         const text = lastUser ? extractMessageText(lastUser.content).trim() : "";
-        if (text) await classify(text, FIREWALL_HOOK_TO_LABEL[FirewallHook.CHAT_MODEL_START], runId);
+        const key = lastUser === undefined ? undefined : await verdictKey(lastUser, threads.get(runId), requestedMode);
+        if (text && allowedInputs.get(key) === undefined) {
+          await classify(text, FIREWALL_HOOK_TO_LABEL[FirewallHook.CHAT_MODEL_START], runId, undefined, () => {
+            if (key !== undefined) allowedInputs.set(key, true);
+          });
+        }
       }
       return run;
     }
@@ -491,9 +505,44 @@ async function buildLangChainHandler(
     handler.finishRun(runId);
   };
   handlerCleanups.set(handler, () => handler.finishAll());
+  handlerVerdicts.set(handler, deferred);
   return handler;
 }
 
+/** Release chunks only once every verdict started so far has passed, pulling upstream meanwhile. */
+async function* withheld<T>(upstream: AsyncIterable<T>, verdicts: readonly Deferred[]): AsyncGenerator<T> {
+  const iterator = upstream[Symbol.asyncIterator]();
+  const buffer: T[] = [];
+  const pull = (): Promise<IteratorResult<T>> => {
+    const pending = iterator.next();
+    pending.catch(() => undefined);
+    return pending;
+  };
+  let next = pull();
+  try {
+    for (;;) {
+      let step: IteratorResult<T> | undefined;
+      if (buffer.length > 0) {
+        for (const verdict of verdicts) verdict.checkAll();
+        if (verdicts.every((verdict) => verdict.idle())) {
+          yield* buffer.splice(0);
+          continue;
+        }
+        step = await Promise.race([next, Promise.all(verdicts.map((verdict) => verdict.settled())).then(() => undefined)]);
+        if (step === undefined) continue;
+      } else {
+        step = await next;
+      }
+      if (step.done) break;
+      buffer.push(step.value);
+      next = pull();
+    }
+    for (const verdict of verdicts) await verdict.joinAll();
+    yield* buffer;
+  } finally {
+    await iterator.return?.();
+  }
+}
 
 /** Protect a runnable using its actual invocation config, including direct model/tool calls. */
 export async function protectLangChainRunnable<RunInput, RunOutput, CallOptions extends RunnableConfig = RunnableConfig>(
@@ -525,7 +574,11 @@ export async function protectLangChainRunnable<RunInput, RunOutput, CallOptions 
       });
       const scoped = new RunnableBinding({ bound: this.bound, config: this.config, configFactories: scopedFactories });
       const config = await scoped._mergeConfig(...configs);
-      return { config, dispose: () => { for (const handler of created) handlerCleanups.get(handler)?.(); } };
+      return {
+        config,
+        verdicts: created.flatMap((handler) => handlerVerdicts.get(handler) ?? []),
+        dispose: () => { for (const handler of created) handlerCleanups.get(handler)?.(); },
+      };
     }
     override async invoke(input: RunInput, options?: Partial<CallOptions>): Promise<RunOutput> {
       const scoped = await this.scopedConfig(options, this.kwargs);
@@ -536,7 +589,7 @@ export async function protectLangChainRunnable<RunInput, RunOutput, CallOptions 
       let upstream;
       try { upstream = await this.bound.stream(input, scoped.config); } catch (error) { scoped.dispose(); throw error; }
       const managed = async function* () {
-        try { yield* upstream; } finally { scoped.dispose(); }
+        try { yield* withheld(upstream, scoped.verdicts); } finally { scoped.dispose(); }
       };
       return IterableReadableStream.fromAsyncGenerator(managed());
     }

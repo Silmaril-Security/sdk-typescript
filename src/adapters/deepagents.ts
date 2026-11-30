@@ -1,7 +1,7 @@
 // Copyright (c) 2024-2026 Silmaril Security Inc. All rights reserved.
 
 /** Optional Deep Agents integration. Import from @silmaril-security/sdk/adapters/deepagents. */
-import { AIMessage, HumanMessage, ToolMessage } from "@langchain/core/messages";
+import { AIMessage, HumanMessage, ToolMessage, type BaseMessage } from "@langchain/core/messages";
 import { ensureConfig } from "@langchain/core/runnables";
 import type { StructuredTool } from "@langchain/core/tools";
 import { Command } from "@langchain/langgraph";
@@ -24,6 +24,7 @@ import { conversationId as conversationOf } from "../pending.js";
 import type { BlockResult, ClassifyEvent, ClassifyOptions, FirewallMode } from "../types.js";
 
 import { nativeThreadId, rejectConversationOptions } from "./thread-identity.js";
+import { Remembered, verdictKey } from "./verdict-cache.js";
 
 export const SAFE_TOOL_MESSAGE = "Silmaril Firewall blocked this tool interaction. Choose a different safe action.";
 export const SAFE_FINAL_MESSAGE = "Silmaril Firewall stopped this request after repeated unsafe actions.";
@@ -232,7 +233,7 @@ export interface DeepAgentsMiddlewareOptions {
   failOpen?: boolean;
   maxBlockedAttempts?: number;
   onClassify?: (event: ClassifyEvent) => void;
-  /** Classify user input while the model call runs; tool checks still wait for their verdict. */
+  /** Classify user input and tool results while the next model call runs. Tool calls and model output still wait for their verdict. */
   parallel?: boolean;
 }
 
@@ -290,25 +291,48 @@ function remoteNotification(message: { additional_kwargs?: Record<string, unknow
     || (extra.deepagents_notification !== null && typeof extra.deepagents_notification === "object");
 }
 
-async function notificationKey(message: { id?: string; content: unknown; additional_kwargs?: Record<string, unknown> }, threadId: string | undefined, mode: FirewallMode | undefined): Promise<string | undefined> {
-  if (!threadId || !message.id) return undefined;
-  try {
-    const payload = JSON.stringify([message.content, message.additional_kwargs]);
-    const digest = await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(payload));
-    const hash = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
-    return JSON.stringify([threadId, message.id, hash, mode]);
-  } catch {
-    // Unserializable messages or unavailable hashing always receive a fresh check.
-    return undefined;
-  }
-}
-
 interface Decision {
   enforce: boolean;
   mode: FirewallMode | undefined;
   cacheable?: boolean;
   /** Resolves true once a background classification has completed. */
   observed?: Promise<boolean>;
+}
+
+const ASYNC_TASK_TOOLS: ReadonlySet<string> = new Set([
+  "start_async_task", "check_async_task", "update_async_task", "cancel_async_task", "list_async_tasks",
+]);
+
+function lastIndexWhere<T>(items: readonly T[], predicate: (item: T) => boolean): number {
+  for (let index = items.length - 1; index >= 0; index--) {
+    if (predicate(items[index]!)) return index;
+  }
+  return -1;
+}
+
+function blockedToolMessage(toolCallId: string, name: string | undefined, id?: string): ToolMessage {
+  const message = new ToolMessage({
+    content: SAFE_TOOL_MESSAGE,
+    tool_call_id: toolCallId,
+    ...(name === undefined ? {} : { name }),
+    ...(id === undefined ? {} : { id }),
+    additional_kwargs: { silmarilBlocked: BLOCKED_TOOL_MARKER },
+  });
+  issuedBlockedMessages.add(message);
+  return message;
+}
+
+function isBlockedToolMessage(message: BaseMessage): boolean {
+  return ToolMessage.isInstance(message) && message.content === SAFE_TOOL_MESSAGE
+    && message.additional_kwargs?.silmarilBlocked === BLOCKED_TOOL_MARKER;
+}
+
+function identified(message: AIMessage): string {
+  if (!message.id) {
+    message.id = globalThis.crypto.randomUUID();
+    message.lc_kwargs.id = message.id;
+  }
+  return message.id;
 }
 
 export function createDeepAgentsMiddleware(firewall: Firewall, options: DeepAgentsMiddlewareOptions = {}) {
@@ -318,9 +342,11 @@ export function createDeepAgentsMiddleware(firewall: Firewall, options: DeepAgen
     throw new Error("maxBlockedAttempts must be a positive integer");
   }
   const effectiveMode = validateMode(options.mode) ?? firewall.mode;
-  const notificationChecks = new Map<string, boolean>();
+  const verdicts = new Remembered<boolean>();
+  const toolResultChecks = new Remembered<Promise<Decision>>();
   const parallel = options.parallel ?? false;
-  const background = effectiveMode === "shadow" && options.failOpen !== false;
+  const background = (effectiveMode === "shadow" || effectiveMode === "warn") && options.failOpen !== false;
+  const queued = parallel && !background;
 
   const decide = (result: BlockResult, text: string, hook: HookLabel, toolName?: string): Decision => {
     const mode = effectiveMode ?? result.mode ?? "block";
@@ -364,93 +390,131 @@ export function createDeepAgentsMiddleware(firewall: Firewall, options: DeepAgen
 
   const classify = (text: string, hook: HookLabel, conversationId: string | undefined, toolName?: string): Promise<Decision> => {
     const check = prepare(text, hook, conversationId, toolName);
-    return parallel && !background
-      ? firewall.pending.submit(check, conversationOf({ conversationId }))
-      : check();
+    const decision = queued ? firewall.pending.submit(check, conversationOf({ conversationId })) : check();
+    decision.catch(() => undefined);
+    return decision;
   };
 
-  const rememberNotification = (key: string, blocked: boolean): void => {
-    notificationChecks.set(key, blocked);
-    while (notificationChecks.size > 1024) notificationChecks.delete(notificationChecks.keys().next().value!);
+  const toolResultKey = (conversationId: string | undefined, toolCallId: string): string => JSON.stringify([conversationId ?? null, toolCallId]);
+
+  const unverifiedToolResults = (messages: readonly BaseMessage[], conversationId: string | undefined) => {
+    const lastModelTurn = lastIndexWhere(messages, (message) => AIMessage.isInstance(message));
+    return messages.flatMap((message, index) => index > lastModelTurn && ToolMessage.isInstance(message) && !isBlockedToolMessage(message)
+      ? [{
+        index,
+        message,
+        decision: toolResultChecks.take(toolResultKey(conversationId, message.tool_call_id))
+          ?? classify(textOf(message), HookLabel.TOOL_RESPONSE, conversationId, message.name),
+      }]
+      : []);
   };
 
   return createMiddleware({
     name: "SilmarilDeepAgentsMiddleware",
     wrapModelCall: async (request, handler) => {
       const conversationId = nativeThreadId(request.runtime, undefined, undefined, ensureConfig());
-      const messages = [];
-      for (const message of request.messages) {
-        let blocked = false;
-        if (remoteNotification(message)) {
-          const key = await notificationKey(message, conversationId, effectiveMode);
-          const cached = key === undefined ? undefined : notificationChecks.get(key);
-          if (cached !== undefined) {
-            blocked = cached;
-            notificationChecks.delete(key!); notificationChecks.set(key!, cached);
-          } else {
-            const decision = await classify(textOf(message), HookLabel.TOOL_RESPONSE, conversationId, "async_subagent");
-            blocked = decision.enforce;
-            if (key !== undefined && decision.cacheable) rememberNotification(key, blocked);
-            if (key !== undefined) {
-              void decision.observed?.then((completed) => {
-                if (completed) rememberNotification(key, false);
-              });
-            }
-          }
+      const messages = [...request.messages];
+      const notifications: Array<{ index: number; key: string | undefined; decision: Promise<Decision> }> = [];
+      for (const [index, message] of request.messages.entries()) {
+        if (!remoteNotification(message)) continue;
+        const key = await verdictKey(message, conversationId, effectiveMode);
+        const cached = verdicts.get(key);
+        if (cached !== undefined) {
+          if (cached) messages[index] = new HumanMessage({ content: SAFE_TOOL_MESSAGE, ...(message.id === undefined ? {} : { id: message.id }) });
+          continue;
         }
-        messages.push(blocked
-          ? new HumanMessage({ content: SAFE_TOOL_MESSAGE, ...(message.id === undefined ? {} : { id: message.id }) })
-          : message);
+        const decision = classify(textOf(message), HookLabel.TOOL_RESPONSE, conversationId, "async_subagent");
+        if (!queued) await decision;
+        notifications.push({ index, key, decision });
       }
-      request = { ...request, messages };
+      const toolResults = queued ? unverifiedToolResults(request.messages, conversationId) : [];
       const history = request.state.messages;
-      let lastUserIndex = -1;
-      for (let i = history.length - 1; i >= 0; i--) {
-        if (HumanMessage.isInstance(history[i])) {
-          lastUserIndex = i;
-          break;
+      const lastUserIndex = lastIndexWhere(history, (message) => HumanMessage.isInstance(message));
+      const blockedCount = history.slice(lastUserIndex + 1).filter(isBlockedToolMessage).length;
+      const latestUserIndex = lastIndexWhere(request.messages, (message) => HumanMessage.isInstance(message) && !remoteNotification(message));
+      const latestUser = latestUserIndex < 0 ? undefined : request.messages[latestUserIndex]!;
+      const inputKey = latestUser === undefined ? undefined : await verdictKey(latestUser, conversationId, effectiveMode);
+      const checksInput = latestUser !== undefined
+        && (blockedCount >= maxBlockedAttempts || verdicts.get(inputKey) !== false);
+      // The blocked-attempt cap needs the verdict first, so the race stops once it is reached.
+      const racesModel = queued && blockedCount < maxBlockedAttempts;
+      const firstRequest = { ...request, messages: [...messages] };
+      const running = racesModel ? Promise.resolve().then(() => handler(firstRequest)) : undefined;
+      running?.catch(() => undefined);
+      const inputDecision = checksInput ? await classify(textOf(latestUser), HookLabel.USER_INPUT, conversationId) : undefined;
+      if (inputDecision?.enforce) return new AIMessage(SAFE_OUTPUT_MESSAGE);
+      if (inputKey !== undefined && inputDecision !== undefined && (inputDecision.cacheable || inputDecision.observed !== undefined)) {
+        verdicts.set(inputKey, false);
+      }
+      let changed = false;
+      for (const { index, key, decision } of notifications) {
+        const verdict = await decision;
+        if (key !== undefined && verdict.cacheable) verdicts.set(key, verdict.enforce);
+        if (key !== undefined) {
+          void verdict.observed?.then((completed) => {
+            if (completed) verdicts.set(key, false);
+          });
+        }
+        if (verdict.enforce) {
+          const message = request.messages[index]!;
+          messages[index] = new HumanMessage({ content: SAFE_TOOL_MESSAGE, ...(message.id === undefined ? {} : { id: message.id }) });
+          changed = true;
         }
       }
-      const blockedCount = history.slice(lastUserIndex + 1).filter(
-        (message) => ToolMessage.isInstance(message) && message.content === SAFE_TOOL_MESSAGE
-          && message.additional_kwargs?.silmarilBlocked === BLOCKED_TOOL_MARKER,
-      ).length;
-      const latestUser = [...request.messages].reverse().find(HumanMessage.isInstance);
-      // The blocked-attempt cap needs the verdict first, so the race stops once it is reached.
-      const racesModel = parallel && !background && blockedCount < maxBlockedAttempts;
-      const protectedRequest = request;
-      const running = racesModel ? Promise.resolve().then(() => handler(protectedRequest)) : undefined;
-      running?.catch(() => undefined);
-      const inputDecision = latestUser === undefined
-        ? undefined
-        : await classify(textOf(latestUser), HookLabel.USER_INPUT, conversationId);
-      if (inputDecision?.enforce) return new AIMessage(SAFE_OUTPUT_MESSAGE);
-      const capMode = effectiveMode ?? inputDecision?.mode ?? "block";
-      // Only genuine prior Block markers count, and the terminal cap requires current effective Block mode.
-      if (blockedCount >= maxBlockedAttempts && capMode === "block") {
-        return new AIMessage(SAFE_FINAL_MESSAGE);
+      const replacements: ToolMessage[] = [];
+      let lateDenials = 0;
+      for (const { index, message, decision } of toolResults) {
+        if (!(await decision).enforce) continue;
+        const replacement = blockedToolMessage(message.tool_call_id, message.name, message.id);
+        messages[index] = replacement;
+        if (message.id !== undefined) replacements.push(replacement);
+        lateDenials += 1;
+        changed = true;
       }
-      const response = await (running ?? handler(request));
+      const capMode = effectiveMode ?? inputDecision?.mode ?? "block";
+      const discarded = changed && running !== undefined
+        ? await running.then((result) => result, () => undefined)
+        : undefined;
+      const withState = (final: AIMessage | Command, raw: unknown): AIMessage | Command => {
+        if (replacements.length === 0) return final;
+        const update: BaseMessage[] = [...replacements];
+        if (AIMessage.isInstance(final) && final !== raw) {
+          update.push(new AIMessage({
+            content: final.content,
+            ...(AIMessage.isInstance(raw) ? { id: identified(raw) } : {}),
+          }));
+        }
+        return new Command({ update: { messages: update } });
+      };
+      // Only genuine Block markers count, and the terminal cap requires current effective Block mode.
+      if (blockedCount + lateDenials >= maxBlockedAttempts && capMode === "block") {
+        return withState(new AIMessage(SAFE_FINAL_MESSAGE), discarded);
+      }
+      const response = changed || running === undefined
+        ? await handler({ ...request, messages })
+        : await running;
       if (response instanceof Command && (await classify(textOfStructuredValue(response.update), HookLabel.LLM_OUTPUT, conversationId)).enforce) {
-        return new AIMessage(SAFE_OUTPUT_MESSAGE);
+        return withState(new AIMessage(SAFE_OUTPUT_MESSAGE), response);
       }
       if (AIMessage.isInstance(response) && (await classify(textOf(response), HookLabel.LLM_OUTPUT, conversationId)).enforce) {
-        return new AIMessage(SAFE_OUTPUT_MESSAGE);
+        return withState(new AIMessage(SAFE_OUTPUT_MESSAGE), response);
       }
-      return response;
+      return withState(response, response);
+    },
+    afterAgent: async (state, runtime) => {
+      if (!queued) return undefined;
+      const conversationId = nativeThreadId(runtime, undefined, undefined, ensureConfig());
+      const replacements: ToolMessage[] = [];
+      for (const { message, decision } of unverifiedToolResults((state as { messages: BaseMessage[] }).messages, conversationId)) {
+        if ((await decision).enforce && message.id !== undefined) {
+          replacements.push(blockedToolMessage(message.tool_call_id, message.name, message.id));
+        }
+      }
+      return replacements.length === 0 ? undefined : { messages: replacements };
     },
     wrapToolCall: async (request, handler) => {
       const conversationId = nativeThreadId(request.runtime, undefined, undefined, ensureConfig());
-      const safe = () => {
-        const message = new ToolMessage({
-          content: SAFE_TOOL_MESSAGE,
-          tool_call_id: request.toolCall.id ?? "",
-          name: request.toolCall.name,
-          additional_kwargs: { silmarilBlocked: BLOCKED_TOOL_MARKER },
-        });
-        issuedBlockedMessages.add(message);
-        return message;
-      };
+      const safe = (): ToolMessage => blockedToolMessage(request.toolCall.id ?? "", request.toolCall.name);
       if ((await classify(JSON.stringify(request.toolCall.args ?? {}), HookLabel.TOOL_CALL, conversationId, request.toolCall.name)).enforce) {
         return safe();
       }
@@ -465,8 +529,13 @@ export function createDeepAgentsMiddleware(firewall: Firewall, options: DeepAgen
         const decision = await classify("[uninspectable tool result]", HookLabel.TOOL_RESPONSE, conversationId, request.toolCall.name);
         return decision.mode === "block" ? safe() : stripAllowedMarker(result);
       }
-      if ((await classify(resultText, HookLabel.TOOL_RESPONSE, conversationId, request.toolCall.name)).enforce) {
-        if (["start_async_task", "check_async_task", "update_async_task", "cancel_async_task", "list_async_tasks"].includes(request.toolCall.name)
+      const decision = classify(resultText, HookLabel.TOOL_RESPONSE, conversationId, request.toolCall.name);
+      if (queued && request.toolCall.id) {
+        toolResultChecks.set(toolResultKey(conversationId, request.toolCall.id), decision);
+        return stripAllowedMarker(result);
+      }
+      if ((await decision).enforce) {
+        if (ASYNC_TASK_TOOLS.has(request.toolCall.name)
           && result instanceof Command && result.update && !Array.isArray(result.update)
           && "asyncTasks" in result.update) {
           return new Command({ update: { messages: [safe()], asyncTasks: result.update.asyncTasks } });

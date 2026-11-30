@@ -177,4 +177,6 @@ export interface MiddlewareOptions {
   onClassify?: (event: ClassifyEvent) => void;
   /** Run the input check beside the model call and withhold the result until its verdict. */
   parallel?: boolean;
+  /** Shadow and Warn classify in the background unless this is false, which keeps them inline so classification errors reach the caller. */
+  failOpen?: boolean;
 }
