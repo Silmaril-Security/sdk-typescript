@@ -11,7 +11,7 @@ import type { Firewall } from "../firewall.js";
 import { FirewallBlockedException } from "../exceptions.js";
 import { HookLabel } from "../hooks.js";
 import { validateMode } from "../modes.js";
-import { alongside } from "../pending.js";
+import { alongside, reportBackground } from "../pending.js";
 import type { BlockResult, MiddlewareOptions } from "../types.js";
 
 export const DEFAULT_V4_MAX_BUFFERED_BYTES = 1_048_576;
@@ -263,6 +263,7 @@ export function createMiddlewareV4(
       : options.shadowMode ? "shadow" : "block"
   );
   const possibleBlock = requestedMode === undefined || requestedMode === "block";
+  const background = !possibleBlock && options.failOpen !== false;
   const maxBufferedBytes = validatePositiveLimit(
     options.maxBufferedBytes,
     DEFAULT_V4_MAX_BUFFERED_BYTES,
@@ -281,13 +282,22 @@ export function createMiddlewareV4(
     signal?: AbortSignal,
   ): Promise<void> => {
     if (!text.trim()) return;
-    const classify = (): Promise<BlockResult> => firewall.classify(text, {
+    const request = {
       hook,
       ...(context.toolName === undefined ? {} : { toolName: context.toolName }),
       ...(requestedMode === undefined ? {} : { mode: requestedMode }),
-      ...(signal === undefined ? {} : { signal }),
-    });
-    const result = await (parallel ? firewall.pending.submit(classify, undefined, signal) : classify());
+    };
+    if (background) {
+      void firewall.observe(text, request).then((result) => {
+        if (result !== undefined) report(result, text, hook, context);
+      }).catch((error: unknown) => reportBackground("onClassify callback threw", error));
+      return;
+    }
+    const classify = (): Promise<BlockResult> => firewall.classify(text, { ...request, ...(signal === undefined ? {} : { signal }) });
+    report(await (parallel ? firewall.pending.submit(classify, undefined, signal) : classify()), text, hook, context);
+  };
+
+  const report = (result: BlockResult, text: string, hook: HookLabel, context: StepContext): void => {
     const blocked =
       result.prediction === "MALICIOUS" || result.governance?.action === "block";
     const effectiveMode = requestedMode ?? result.mode ?? "block";

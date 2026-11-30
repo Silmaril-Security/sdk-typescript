@@ -26,6 +26,7 @@ import {
   validateLimit,
 } from "./pending.js";
 import { sanitizeText } from "./sanitization.js";
+import { Remembered } from "./verdicts.js";
 import { isPythonNonblankString, validateThreshold } from "./validation.js";
 import type {
   BlockResult,
@@ -45,7 +46,7 @@ import type {
   ReviewLevel,
 } from "./types.js";
 
-export const SDK_VERSION = "0.11.4";
+export const SDK_VERSION = "0.12.0";
 export const DEFAULT_TIMEOUT_MS = 10_000;
 const DEFAULT_MAX_RETRIES = 5;
 const MAX_BACKOFF_SECONDS = 30;
@@ -588,6 +589,8 @@ export class Firewall {
   readonly review: ReviewLevel | undefined;
   /** @internal Shared by adapters so one conversation keeps a single send order. */
   readonly pending: PendingVerdicts;
+  /** @internal Verdicts adapters remember per thread and message, shared across invocations on this client. */
+  readonly verdicts = new Remembered<boolean>();
 
   private readonly headers: Readonly<Record<string, string>>;
 

@@ -5,7 +5,7 @@ import type { Firewall } from "../firewall.js";
 import { FirewallBlockedException } from "../exceptions.js";
 import { HookLabel } from "../hooks.js";
 import { validateMode } from "../modes.js";
-import { alongside } from "../pending.js";
+import { alongside, reportBackground } from "../pending.js";
 import type { BlockResult, MiddlewareOptions } from "../types.js";
 
 interface VercelContentPart {
@@ -169,6 +169,7 @@ export function createMiddleware(
       ? firewall.mode
       : options.shadowMode ? "shadow" : "block"
   );
+  const background = (requestedMode === "shadow" || requestedMode === "warn") && options.failOpen !== false;
 
   const classifyOrBlock = async (
     text: string,
@@ -178,16 +179,24 @@ export function createMiddleware(
     if (!text.trim()) {
       return;
     }
+    const { toolName } = context;
+    const request = {
+      hook,
+      ...(toolName !== undefined ? { toolName } : {}),
+      ...(requestedMode !== undefined ? { mode: requestedMode } : {}),
+    };
+    if (background) {
+      void firewall.observe(text, request).then((result) => {
+        if (result !== undefined) report(result, text, hook, context);
+      }).catch((error: unknown) => reportBackground("onClassify callback threw", error));
+      return;
+    }
+    const classify = (): Promise<BlockResult> => firewall.classify(text, request);
+    report(await (parallel ? firewall.pending.submit(classify) : classify()), text, hook, context);
+  };
+
+  const report = (result: BlockResult, text: string, hook: HookLabel, context: VercelStepContext): void => {
     const { toolName, toolCallId } = context;
-    const classify = (): Promise<BlockResult> => firewall.classify(
-      text,
-      {
-        hook,
-        ...(toolName !== undefined ? { toolName } : {}),
-        ...(requestedMode !== undefined ? { mode: requestedMode } : {}),
-      },
-    );
-    const result = await (parallel ? firewall.pending.submit(classify) : classify());
     const threshold = result.threshold;
     const blocked = result.prediction === "MALICIOUS" || result.governance?.action === "block";
     const effectiveMode = requestedMode ?? result.mode ?? "block";

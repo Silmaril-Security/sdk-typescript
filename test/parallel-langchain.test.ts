@@ -1,8 +1,8 @@
 // Copyright (c) 2024-2026 Silmaril Security Inc. All rights reserved.
 
-import { AIMessage } from "@langchain/core/messages";
+import { AIMessage, HumanMessage, ToolMessage } from "@langchain/core/messages";
 import { FakeListChatModel } from "@langchain/core/utils/testing";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { FirewallBlockedException, HookLabel } from "../src/index.js";
 import { createLangChainHandler, protectLangChainRunnable } from "../src/adapters/langchain.js";
@@ -207,5 +207,131 @@ describe("LangChain adapter in shadow mode", () => {
     const inline = await handlerFor(held, { failOpen: false });
     await inline.handleChatModelStart({}, USER, "model-2");
     expect(held.calls).toHaveLength(2);
+  });
+});
+
+describe("LangChain parallel contract", () => {
+  it("runnable_stream_withholds_chunks_until_verdict", async () => {
+    const held = heldFirewall();
+    const model = await protectLangChainRunnable(
+      held.firewall, new FakeListChatModel({ responses: ["done"] }), { parallel: true },
+    );
+    const received: string[] = [];
+
+    const streamed = (async () => {
+      for await (const chunk of await model.stream("question")) received.push(String(chunk.content));
+    })();
+    await held.started;
+    await settleQueue();
+    await settleQueue();
+    expect(received).toEqual([]);
+    held.release();
+    await streamed;
+
+    expect(received.join("")).toBe("done");
+  });
+
+  it("runnable_stream_releases_nothing_for_a_blocked_input", async () => {
+    const held = heldFirewall(["MALICIOUS"]);
+    const model = await protectLangChainRunnable(
+      held.firewall, new FakeListChatModel({ responses: ["leaked"] }), { parallel: true },
+    );
+    const received: string[] = [];
+
+    const streamed = (async () => {
+      for await (const chunk of await model.stream("attack")) received.push(String(chunk.content));
+    })();
+    await held.started;
+    held.release();
+
+    await expect(streamed).rejects.toBeInstanceOf(FirewallBlockedException);
+    expect(received).toEqual([]);
+  });
+
+  it.each([
+    ["identified", "user-1", 1],
+    ["unidentified", undefined, 2],
+  ] as const)("runnable_remembers_allowed_user_input_across_invocations (%s)", async (_name, id, expected) => {
+    const held = heldFirewall();
+    held.release();
+    const model = await protectLangChainRunnable(
+      held.firewall, new FakeListChatModel({ responses: ["first", "second"] }), { parallel: true },
+    );
+    const user = new HumanMessage({ content: "question", ...(id === undefined ? {} : { id }) });
+    const config = { configurable: { thread_id: "conversation-1" } };
+
+    await model.invoke([user], config);
+    await model.invoke([
+      user,
+      new AIMessage({ content: "", tool_calls: [{ id: "call-1", name: "search", args: {} }] }),
+      new ToolMessage({ content: "result", tool_call_id: "call-1" }),
+    ], config);
+
+    expect(held.calls.filter((call) => call.hook === HookLabel.USER_INPUT)).toHaveLength(expected);
+  });
+
+  it("runnable_stream_applies_backpressure_at_the_chunk_limit", async () => {
+    const held = heldFirewall();
+    let produced = 0;
+    class CountingModel extends FakeListChatModel {
+      override async *_streamResponseChunks(...args: Parameters<FakeListChatModel["_streamResponseChunks"]>) {
+        for await (const chunk of super._streamResponseChunks(...args)) {
+          produced += 1;
+          yield chunk;
+        }
+      }
+    }
+    const model = await protectLangChainRunnable(
+      held.firewall, new CountingModel({ responses: ["x".repeat(1500)] }), { parallel: true },
+    );
+    const received: string[] = [];
+
+    const streamed = (async () => {
+      for await (const chunk of await model.stream("question")) received.push(String(chunk.content));
+    })();
+    await held.started;
+    for (let round = 0; round < 20; round++) await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(received).toEqual([]);
+    expect(produced).toBeGreaterThanOrEqual(1024);
+    expect(produced).toBeLessThan(1040);
+    held.release();
+    await streamed;
+
+    expect(received.join("")).toBe("x".repeat(1500));
+  });
+
+  it("background_check_that_fails_is_classified_again", async () => {
+    const held = heldFirewall(["BENIGN"], { mode: "shadow" });
+    held.firewall.classify = vi.fn(async () => { throw new Error("unavailable"); }) as typeof held.firewall.classify;
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const model = await protectLangChainRunnable(held.firewall, new FakeListChatModel({ responses: ["first", "second"] }));
+    const user = new HumanMessage({ content: "question", id: "user-1" });
+    const config = { configurable: { thread_id: "conversation-1" } };
+    const userChecks = (): number => vi.mocked(held.firewall.classify).mock.calls
+      .filter(([, options]) => options?.hook === HookLabel.USER_INPUT).length;
+
+    await model.invoke([user], config);
+    await held.firewall.flush();
+    const afterFirst = userChecks();
+    await model.invoke([user, new AIMessage("more")], config);
+    await held.firewall.flush();
+    warn.mockRestore();
+
+    expect(afterFirst).toBeGreaterThan(0);
+    expect(userChecks()).toBe(afterFirst * 2);
+  });
+
+  it("shadow_classifies_in_background", async () => {
+    for (const mode of ["shadow", "warn"] as const) {
+      const held = heldFirewall(["MALICIOUS"], { mode });
+      const handler = await handlerFor(held);
+
+      await handler.handleChatModelStart({}, USER, "model");
+      await handler.handleLLMEnd(ANSWER, "model");
+      expect(held.calls.map((call) => call.hook)).toEqual([HookLabel.USER_INPUT, HookLabel.LLM_OUTPUT]);
+
+      held.release();
+      await held.firewall.flush();
+    }
   });
 });
