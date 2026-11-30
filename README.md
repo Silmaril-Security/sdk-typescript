@@ -203,11 +203,16 @@ Events that belong to one conversation are not independent. Send them with
 ordered individual `classify()` calls that share `metadata.conversationId`, and
 wait for each call before sending the next event for that conversation.
 
-Pass a `signal` to cancel one call without touching its siblings:
+Pass a `signal` to cancel one call without touching its siblings. In Node's
+HTTP server, listen for the outgoing response closing before it finishes:
 
 ```ts
 const controller = new AbortController();
-request.on("close", () => controller.abort());
+const abortIfDisconnected = () => {
+  if (!response.writableFinished) controller.abort();
+};
+response.once("close", abortIfDisconnected);
+if (response.destroyed) abortIfDisconnected();
 
 try {
   const result = await fw.classify(userInput, {
@@ -220,6 +225,8 @@ try {
     return; // caller went away
   }
   throw err;
+} finally {
+  response.off("close", abortIfDisconnected);
 }
 ```
 
