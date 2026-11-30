@@ -1,6 +1,6 @@
 // Copyright (c) 2024-2026 Silmaril Security Inc. All rights reserved.
 
-import { AIMessage } from "@langchain/core/messages";
+import { AIMessage, HumanMessage, ToolMessage } from "@langchain/core/messages";
 import { FakeListChatModel } from "@langchain/core/utils/testing";
 import { describe, expect, it } from "vitest";
 
@@ -246,6 +246,28 @@ describe("LangChain parallel contract", () => {
 
     await expect(streamed).rejects.toBeInstanceOf(FirewallBlockedException);
     expect(received).toEqual([]);
+  });
+
+  it.each([
+    ["identified", "user-1", 1],
+    ["unidentified", undefined, 2],
+  ] as const)("runnable_remembers_allowed_user_input_across_invocations (%s)", async (_name, id, expected) => {
+    const held = heldFirewall();
+    held.release();
+    const model = await protectLangChainRunnable(
+      held.firewall, new FakeListChatModel({ responses: ["first", "second"] }), { parallel: true },
+    );
+    const user = new HumanMessage({ content: "question", ...(id === undefined ? {} : { id }) });
+    const config = { configurable: { thread_id: "conversation-1" } };
+
+    await model.invoke([user], config);
+    await model.invoke([
+      user,
+      new AIMessage({ content: "", tool_calls: [{ id: "call-1", name: "search", args: {} }] }),
+      new ToolMessage({ content: "result", tool_call_id: "call-1" }),
+    ], config);
+
+    expect(held.calls.filter((call) => call.hook === HookLabel.USER_INPUT)).toHaveLength(expected);
   });
 
   it("shadow_classifies_in_background", async () => {

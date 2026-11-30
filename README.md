@@ -810,8 +810,10 @@ so far have passed, while the model keeps generating. A bare handler, and
 `streamEvents()` consumers, can see tokens before a pending verdict arrives,
 so use the runnable wrapper when streamed output must wait for it.
 
-A handler remembers each allowed user message by thread ID and message ID, so
-later model calls in that conversation do not classify the same message again.
+The `Firewall` client remembers each allowed user message by thread ID and
+message ID, so later model calls in that conversation do not classify the same
+message again, even across separate invocations of a protected runnable. A
+message without an ID is classified on every model call.
 In Shadow and Warn every check runs in the background and nothing is joined,
 unless `failOpen: false` requires each classification to succeed. The LangChain run ID is sent as
 `metadata.langgraph.run_id`; every classification gets a distinct
@@ -914,8 +916,8 @@ Tool calls and model output always wait for their verdict, and the input check
 waits again once `maxBlockedAttempts` is reached. A resumed run checks any tool
 result whose verdict was never joined before the model call uses it.
 
-The middleware remembers each allowed user message by thread ID and message
-ID, so later model calls in the same turn do not classify it again. Shadow and
+The `Firewall` client remembers each allowed user message by thread ID and
+message ID, so later model calls in that conversation do not classify it again. Shadow and
 Warn classify in the background unless `failOpen` is `false`. LangGraph
 `messages` streams can show tokens from a model call whose response is later
 discarded.

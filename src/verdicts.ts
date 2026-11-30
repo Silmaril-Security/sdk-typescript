@@ -1,6 +1,6 @@
 // Copyright (c) 2024-2026 Silmaril Security Inc. All rights reserved.
 
-import type { FirewallMode } from "../types.js";
+import type { FirewallMode } from "./types.js";
 
 const REMEMBERED_LIMIT = 1024;
 

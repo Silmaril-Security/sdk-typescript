@@ -33,7 +33,7 @@ import {
 } from "../utils/extract.js";
 
 import { rejectConversationOptions, RunThreadIdentity, validThreadId } from "./thread-identity.js";
-import { Remembered, verdictKey, type KeyedMessage } from "./verdict-cache.js";
+import { verdictKey, type KeyedMessage } from "../verdicts.js";
 
 const handlerCleanups = new WeakMap<object, () => void>();
 const handlerVerdicts = new WeakMap<object, Deferred>();
@@ -109,7 +109,6 @@ async function buildLangChainHandler(
   const threads = new RunThreadIdentity(boundIdentity, () => ensureConfig());
   const { BaseTracer } = await import("@langchain/core/tracers/base");
   const deferred = new Deferred();
-  const allowedInputs = new Remembered<true>();
   const dropScope = (runId: string): void => {
     if (threads.root(runId) === runId) {
       deferred.drop(runId);
@@ -367,9 +366,9 @@ async function buildLangChainHandler(
         const lastUser = findLastUserMessage(batches.flat());
         const text = lastUser ? extractMessageText(lastUser.content).trim() : "";
         const key = lastUser === undefined ? undefined : await verdictKey(lastUser, threads.get(runId), requestedMode);
-        if (text && allowedInputs.get(key) === undefined) {
+        if (text && firewall.verdicts.get(key) !== false) {
           await classify(text, FIREWALL_HOOK_TO_LABEL[FirewallHook.CHAT_MODEL_START], runId, undefined, () => {
-            if (key !== undefined) allowedInputs.set(key, true);
+            if (key !== undefined) firewall.verdicts.set(key, false);
           });
         }
       }

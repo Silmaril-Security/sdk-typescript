@@ -3,6 +3,7 @@
 import { AIMessage, HumanMessage, ToolMessage, type BaseMessage } from "@langchain/core/messages";
 import { fakeModel } from "@langchain/core/testing";
 import { tool } from "@langchain/core/tools";
+import { createMiddleware } from "langchain";
 import { Command } from "@langchain/langgraph";
 import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
@@ -218,6 +219,45 @@ describe("Deep Agents parallel contract", () => {
     expect(model.calls.at(-1)?.messages.filter(ToolMessage.isInstance).map((message: ToolMessage) => message.content))
       .toEqual([SAFE_TOOL_MESSAGE]);
     expect(hooksOf(firewall)).toContain(HookLabel.TOOL_RESPONSE);
+  });
+
+  it("parallel_tool_response_block_with_blocked_rerun_shows_only_the_safe_output", async () => {
+    const run = async (stream: boolean) => {
+      const firewall = denyingFirewall();
+      const outer: unknown[] = [];
+      const recorder = createMiddleware({
+        name: "OuterRecorder",
+        wrapModelCall: async (request, handler) => {
+          const response = await handler(request);
+          outer.push(response.content);
+          return response;
+        },
+      });
+      const search = tool(async () => "deny result", { name: "search", description: "Search", schema: z.object({ query: z.string() }) });
+      const model = fakeModel()
+        .respondWithTools([{ name: "search", args: { query: "safe" }, id: "call-1" }])
+        .respond(new AIMessage("answer from the unchecked result"))
+        .respond(new AIMessage("deny rerun output"));
+      const agent = createProtectedDeepAgent(firewall, {
+        model, tools: [search], middleware: [recorder], silmaril: { parallel: true },
+      });
+      const input = { messages: [new HumanMessage("hello")] };
+      const config = { configurable: { thread_id: "thread-1" } };
+      if (!stream) return { outer, output: JSON.stringify((await agent.invoke(input, config)).messages) };
+      const updates: unknown[] = [];
+      for await (const chunk of await agent.stream(input, { ...config, streamMode: "updates" })) updates.push(chunk);
+      return { outer, output: JSON.stringify(updates) };
+    };
+
+    for (const stream of [false, true]) {
+      const { outer, output } = await run(stream);
+      expect(outer.at(-1)).toBe(SAFE_OUTPUT_MESSAGE);
+      expect(outer).not.toContain("deny rerun output");
+      expect(output).not.toContain("deny rerun output");
+      if (!stream) expect(output).not.toContain("deny result");
+      expect(output).toContain(SAFE_OUTPUT_MESSAGE);
+      expect(output).toContain(SAFE_TOOL_MESSAGE);
+    }
   });
 
   it("parallel_tool_response_resume_rechecks_unverified_result", async () => {

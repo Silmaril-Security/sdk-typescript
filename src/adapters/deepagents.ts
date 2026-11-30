@@ -24,7 +24,7 @@ import { conversationId as conversationOf } from "../pending.js";
 import type { BlockResult, ClassifyEvent, ClassifyOptions, FirewallMode } from "../types.js";
 
 import { nativeThreadId, rejectConversationOptions } from "./thread-identity.js";
-import { Remembered, verdictKey } from "./verdict-cache.js";
+import { Remembered, verdictKey } from "../verdicts.js";
 
 export const SAFE_TOOL_MESSAGE = "Silmaril Firewall blocked this tool interaction. Choose a different safe action.";
 export const SAFE_FINAL_MESSAGE = "Silmaril Firewall stopped this request after repeated unsafe actions.";
@@ -327,12 +327,17 @@ function isBlockedToolMessage(message: BaseMessage): boolean {
     && message.additional_kwargs?.silmarilBlocked === BLOCKED_TOOL_MARKER;
 }
 
-function identified(message: AIMessage): string {
-  if (!message.id) {
-    message.id = globalThis.crypto.randomUUID();
-    message.lc_kwargs.id = message.id;
-  }
-  return message.id;
+function rewriteInPlace(message: AIMessage, content: AIMessage["content"]): void {
+  const { tool_calls: _toolCalls, function_call: _functionCall, ...additional_kwargs } = message.additional_kwargs ?? {};
+  const safe = {
+    content,
+    tool_calls: [],
+    invalid_tool_calls: [],
+    additional_kwargs,
+    ...("tool_call_chunks" in message ? { tool_call_chunks: [] } : {}),
+  };
+  Object.assign(message, safe);
+  Object.assign(message.lc_kwargs, safe);
 }
 
 export function createDeepAgentsMiddleware(firewall: Firewall, options: DeepAgentsMiddlewareOptions = {}) {
@@ -342,7 +347,6 @@ export function createDeepAgentsMiddleware(firewall: Firewall, options: DeepAgen
     throw new Error("maxBlockedAttempts must be a positive integer");
   }
   const effectiveMode = validateMode(options.mode) ?? firewall.mode;
-  const verdicts = new Remembered<boolean>();
   const toolResultChecks = new Remembered<Promise<Decision>>();
   const parallel = options.parallel ?? false;
   const background = (effectiveMode === "shadow" || effectiveMode === "warn") && options.failOpen !== false;
@@ -418,7 +422,7 @@ export function createDeepAgentsMiddleware(firewall: Firewall, options: DeepAgen
       for (const [index, message] of request.messages.entries()) {
         if (!remoteNotification(message)) continue;
         const key = await verdictKey(message, conversationId, effectiveMode);
-        const cached = verdicts.get(key);
+        const cached = firewall.verdicts.get(key);
         if (cached !== undefined) {
           if (cached) messages[index] = new HumanMessage({ content: SAFE_TOOL_MESSAGE, ...(message.id === undefined ? {} : { id: message.id }) });
           continue;
@@ -435,7 +439,7 @@ export function createDeepAgentsMiddleware(firewall: Firewall, options: DeepAgen
       const latestUser = latestUserIndex < 0 ? undefined : request.messages[latestUserIndex]!;
       const inputKey = latestUser === undefined ? undefined : await verdictKey(latestUser, conversationId, effectiveMode);
       const checksInput = latestUser !== undefined
-        && (blockedCount >= maxBlockedAttempts || verdicts.get(inputKey) !== false);
+        && (blockedCount >= maxBlockedAttempts || firewall.verdicts.get(inputKey) !== false);
       // The blocked-attempt cap needs the verdict first, so the race stops once it is reached.
       const racesModel = queued && blockedCount < maxBlockedAttempts;
       const firstRequest = { ...request, messages: [...messages] };
@@ -444,15 +448,15 @@ export function createDeepAgentsMiddleware(firewall: Firewall, options: DeepAgen
       const inputDecision = checksInput ? await classify(textOf(latestUser), HookLabel.USER_INPUT, conversationId) : undefined;
       if (inputDecision?.enforce) return new AIMessage(SAFE_OUTPUT_MESSAGE);
       if (inputKey !== undefined && inputDecision !== undefined && (inputDecision.cacheable || inputDecision.observed !== undefined)) {
-        verdicts.set(inputKey, false);
+        firewall.verdicts.set(inputKey, false);
       }
       let changed = false;
       for (const { index, key, decision } of notifications) {
         const verdict = await decision;
-        if (key !== undefined && verdict.cacheable) verdicts.set(key, verdict.enforce);
+        if (key !== undefined && verdict.cacheable) firewall.verdicts.set(key, verdict.enforce);
         if (key !== undefined) {
           void verdict.observed?.then((completed) => {
-            if (completed) verdicts.set(key, false);
+            if (completed) firewall.verdicts.set(key, false);
           });
         }
         if (verdict.enforce) {
@@ -477,14 +481,12 @@ export function createDeepAgentsMiddleware(firewall: Firewall, options: DeepAgen
         : undefined;
       const withState = (final: AIMessage | Command, raw: unknown): AIMessage | Command => {
         if (replacements.length === 0) return final;
-        const update: BaseMessage[] = [...replacements];
-        if (AIMessage.isInstance(final) && final !== raw) {
-          update.push(new AIMessage({
-            content: final.content,
-            ...(AIMessage.isInstance(raw) ? { id: identified(raw) } : {}),
-          }));
+        if (!AIMessage.isInstance(final) || final === raw) return new Command({ update: { messages: replacements } });
+        if (AIMessage.isInstance(raw)) {
+          rewriteInPlace(raw, final.content);
+          return new Command({ update: { messages: replacements } });
         }
-        return new Command({ update: { messages: update } });
+        return new Command({ update: { messages: [...replacements, final] } });
       };
       // Only genuine Block markers count, and the terminal cap requires current effective Block mode.
       if (blockedCount + lateDenials >= maxBlockedAttempts && capMode === "block") {
