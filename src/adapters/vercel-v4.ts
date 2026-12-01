@@ -298,8 +298,7 @@ export function createMiddlewareV4(
   };
 
   const report = (result: BlockResult, text: string, hook: HookLabel, context: StepContext): void => {
-    const blocked =
-      result.prediction === "MALICIOUS" || result.governance?.action === "block";
+    const blocked = result.action !== "allow";
     const effectiveMode = requestedMode ?? result.mode ?? "block";
     const event = {
       hook,
@@ -315,8 +314,6 @@ export function createMiddlewareV4(
     if (!blocked || effectiveMode !== "block") return;
 
     const error = new FirewallBlockedException({
-      score: result.score,
-      threshold: result.threshold,
       promptText: text,
       hook,
       ...(context.toolName === undefined ? {} : { toolName: context.toolName }),

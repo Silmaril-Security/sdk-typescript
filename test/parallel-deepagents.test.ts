@@ -39,7 +39,7 @@ describe("Deep Agents middleware with parallel", () => {
   });
 
   it("withholds the model response for a blocked input", async () => {
-    const held = heldFirewall(["MALICIOUS"]);
+    const held = heldFirewall(["block"]);
     held.release();
     const middleware = createDeepAgentsMiddleware(held.firewall, { parallel: true });
 
@@ -53,7 +53,7 @@ describe("Deep Agents middleware with parallel", () => {
   });
 
   it("does not wait for a model that fails after its input is blocked", async () => {
-    const held = heldFirewall(["MALICIOUS"]);
+    const held = heldFirewall(["block"]);
     held.release();
     const middleware = createDeepAgentsMiddleware(held.firewall, { parallel: true });
 
@@ -66,7 +66,7 @@ describe("Deep Agents middleware with parallel", () => {
   });
 
   it("decides the blocked-attempt cap before the model runs", async () => {
-    const held = heldFirewall(["MALICIOUS", "BENIGN"]);
+    const held = heldFirewall(["block", "allow"]);
     held.release();
     const middleware = createDeepAgentsMiddleware(held.firewall, { parallel: true, maxBlockedAttempts: 1 });
     const denied = await middleware.wrapToolCall!(
@@ -113,7 +113,7 @@ describe("Deep Agents middleware with a queued input check", () => {
 
 describe("Deep Agents middleware in shadow mode", () => {
   it("classifies an unchanged remote notification once across turns", async () => {
-    const held = heldFirewall(["BENIGN"], { mode: "shadow" });
+    const held = heldFirewall(["allow"], { mode: "shadow" });
     held.release();
     const middleware = createDeepAgentsMiddleware(held.firewall);
     const notification = new HumanMessage({
@@ -134,7 +134,7 @@ describe("Deep Agents middleware in shadow mode", () => {
   });
 
   it("classifies in the background", async () => {
-    const held = heldFirewall(["MALICIOUS"], { mode: "shadow" });
+    const held = heldFirewall(["block"], { mode: "shadow" });
     const events: string[] = [];
     const middleware = createDeepAgentsMiddleware(held.firewall, {
       onClassify: (event) => events.push(event.hook),
@@ -156,9 +156,7 @@ describe("Deep Agents middleware in shadow mode", () => {
 function denyingFirewall() {
   const firewall = new Firewall({ apiKey: "sk-test", apiUrl: "https://api.test.invalid/classify" });
   firewall.classify = vi.fn(async (text) => ({
-    prediction: text.includes("deny") ? "MALICIOUS" : "BENIGN",
-    score: text.includes("deny") ? 0.9 : 0.1,
-    threshold: 0.5,
+    action: text.includes("deny") ? "block" : "allow",
     mode: "block",
   })) as typeof firewall.classify;
   return firewall;
@@ -170,7 +168,7 @@ function hooksOf(firewall: Firewall): Array<HookLabel | undefined> {
 
 describe("Deep Agents parallel contract", () => {
   it("parallel_input_block_before_model_finishes", async () => {
-    const held = heldFirewall(["MALICIOUS"]);
+    const held = heldFirewall(["block"]);
     held.release();
     const middleware = createDeepAgentsMiddleware(held.firewall, { parallel: true });
     const model = vi.fn(() => new Promise<AIMessage>(() => undefined));
@@ -182,7 +180,7 @@ describe("Deep Agents parallel contract", () => {
   });
 
   it("parallel_input_block_after_model_finishes", async () => {
-    const held = heldFirewall(["MALICIOUS"]);
+    const held = heldFirewall(["block"]);
     const middleware = createDeepAgentsMiddleware(held.firewall, { parallel: true });
     let finished = false;
 
@@ -354,7 +352,7 @@ describe("Deep Agents parallel contract", () => {
   });
 
   it("shadow_classifies_in_background", async () => {
-    const held = heldFirewall(["MALICIOUS"], { mode: "shadow" });
+    const held = heldFirewall(["block"], { mode: "shadow" });
     const middleware = createDeepAgentsMiddleware(held.firewall, { parallel: true });
     const user = new HumanMessage({ content: "attack", id: "user-1" });
 
