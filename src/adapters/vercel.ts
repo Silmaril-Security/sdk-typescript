@@ -197,8 +197,7 @@ export function createMiddleware(
 
   const report = (result: BlockResult, text: string, hook: HookLabel, context: VercelStepContext): void => {
     const { toolName, toolCallId } = context;
-    const threshold = result.threshold;
-    const blocked = result.prediction === "MALICIOUS" || result.governance?.action === "block";
+    const blocked = result.action !== "allow";
     const effectiveMode = requestedMode ?? result.mode ?? "block";
     const commonEventFields = {
       hook,
@@ -218,8 +217,6 @@ export function createMiddleware(
     }
 
     const err = new FirewallBlockedException({
-      score: result.score,
-      threshold,
       promptText: text,
       hook,
       ...(toolName !== undefined ? { toolName } : {}),
