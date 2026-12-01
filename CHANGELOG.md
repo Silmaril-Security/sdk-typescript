@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.12.1
+
+- A check whose `signal` aborts just as its conversation's earlier check
+  finishes now stops waiting for a concurrency slot. It no longer stays queued
+  holding its conversation's `maxQueued` depth until a slot opens.
+
 ## 0.12.0
 
 - Make `parallel` behave the same across integrations. Deep Agents now runs

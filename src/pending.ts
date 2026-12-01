@@ -151,6 +151,7 @@ export class PendingVerdicts {
   }
 
   private acquire(signal: AbortSignal | undefined): Promise<void> {
+    signal?.throwIfAborted();
     if (this.running < this.maxConcurrent) {
       this.running++;
       return Promise.resolve();
