@@ -35,10 +35,10 @@ This SDK is distributed as an npm package.
 npm install @silmaril-security/sdk
 ```
 
-Pin version 1.0.0 for reproducible installs:
+Pin version 1.0.1 for reproducible installs:
 
 ```sh
-npm install @silmaril-security/sdk@1.0.0
+npm install @silmaril-security/sdk@1.0.1
 ```
 
 Requires Node 20 or later.
@@ -1110,10 +1110,11 @@ npm run build
 
 ## Publishing
 
-```sh
-npm run build
-npm publish --access public
-```
+Update the package version and changelog in a pull request. The
+[release workflow](https://github.com/Silmaril-Security/sdk-typescript/actions/workflows/release.yml)
+builds and publishes from `main` and creates the matching Git tag. See
+[release notes for maintainers](CONTRIBUTING.md#release-notes) for recovery
+when a tag exists without its npm version.
 
 ## License
 

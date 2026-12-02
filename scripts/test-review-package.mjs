@@ -3,6 +3,7 @@ import { createRequire } from "node:module";
 
 import {
   Firewall as EsmFirewall,
+  FirewallBlockedException as EsmFirewallBlockedException,
   ReviewCompatibilityError as EsmReviewCompatibilityError,
 } from "@silmaril-security/sdk";
 import { createDeepAgentsMiddleware as createEsmDeepAgentsMiddleware } from
@@ -17,6 +18,7 @@ import { createMiddlewareV4 as createEsmVercelMiddlewareV4 } from
 const require = createRequire(import.meta.url);
 const {
   Firewall: CjsFirewall,
+  FirewallBlockedException: CjsFirewallBlockedException,
   ReviewCompatibilityError: CjsReviewCompatibilityError,
 } = require("@silmaril-security/sdk");
 const { createDeepAgentsMiddleware: createCjsDeepAgentsMiddleware } = require(
@@ -177,7 +179,25 @@ async function verifyUnrelatedErrorsFailOpen(suite) {
   assert.equal(handlerCalls, 1);
 }
 
+async function verifyBlockedException(suite) {
+  globalThis.fetch = async () => response({
+    results: [{ ...ALLOW, action: "block", source: "governance" }],
+  });
+  const firewall = new suite.Firewall({ apiKey: "package-test", apiUrl: API_URL });
+  for (const createMiddleware of [suite.createVercelMiddleware, suite.createVercelMiddlewareV4]) {
+    const middleware = createMiddleware(firewall, { scanOutput: false });
+    await assert.rejects(
+      middleware.wrapGenerate({
+        params: { prompt: [{ role: "user", content: "Complete the protected operation." }] },
+        doGenerate: () => assert.fail("The block should prevent generation"),
+      }),
+      suite.FirewallBlockedException,
+    );
+  }
+}
+
 async function runSuite(suite) {
+  await verifyBlockedException(suite);
   await verifyLangChainCompatibility(suite);
   await verifyDeepAgentsCompatibility(suite);
   await verifyUnrelatedErrorsFailOpen(suite);
@@ -191,6 +211,9 @@ try {
   await runSuite({
     name: "ESM",
     Firewall: EsmFirewall,
+    FirewallBlockedException: EsmFirewallBlockedException,
+    createVercelMiddleware: createEsmVercelMiddleware,
+    createVercelMiddlewareV4: createEsmVercelMiddlewareV4,
     ReviewCompatibilityError: EsmReviewCompatibilityError,
     createLangChainHandler: createEsmLangChainHandler,
     createDeepAgentsMiddleware: createEsmDeepAgentsMiddleware,
@@ -198,6 +221,9 @@ try {
   await runSuite({
     name: "CJS",
     Firewall: CjsFirewall,
+    FirewallBlockedException: CjsFirewallBlockedException,
+    createVercelMiddleware: createCjsVercelMiddleware,
+    createVercelMiddlewareV4: createCjsVercelMiddlewareV4,
     ReviewCompatibilityError: CjsReviewCompatibilityError,
     createLangChainHandler: createCjsLangChainHandler,
     createDeepAgentsMiddleware: createCjsDeepAgentsMiddleware,

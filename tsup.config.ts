@@ -12,7 +12,7 @@ export default defineConfig({
   dts: true,
   sourcemap: true,
   clean: true,
-  splitting: false,
+  splitting: true,
   target: "es2022",
   platform: "node",
   external: ["@langchain/core", "@langchain/langgraph", "deepagents", "langchain", "ai"],
