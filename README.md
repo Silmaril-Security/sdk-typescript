@@ -1110,10 +1110,11 @@ npm run build
 
 ## Publishing
 
-```sh
-npm run build
-npm publish --access public
-```
+Update the package version and changelog in a pull request. The
+[release workflow](https://github.com/Silmaril-Security/sdk-typescript/actions/workflows/release.yml)
+builds and publishes from `main` and creates the matching Git tag. See
+[release notes for maintainers](CONTRIBUTING.md#release-notes) for recovery
+when a tag exists without its npm version.
 
 ## License
 
