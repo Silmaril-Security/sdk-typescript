@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.1
 
 - Share exception constructors across the SDK root and adapter entry points
   within each module format so documented `instanceof` checks work.
