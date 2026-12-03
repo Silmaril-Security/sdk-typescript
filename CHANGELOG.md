@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.2
+
+- Document that the optional `@langchain/openai` examples require Node.js 22
+  or later. The core SDK still supports Node.js 20.
+- Document the existing limit of 100 independent inputs per `classifyBatch()`
+  call and how to split larger workloads. Batch behavior is unchanged.
+
 ## 1.0.1
 
 - Share exception constructors across the SDK root and adapter entry points
