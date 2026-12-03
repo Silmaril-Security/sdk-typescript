@@ -35,10 +35,10 @@ This SDK is distributed as an npm package.
 npm install @silmaril-security/sdk
 ```
 
-Pin version 1.0.1 for reproducible installs:
+Pin version 1.0.2 for reproducible installs:
 
 ```sh
-npm install @silmaril-security/sdk@1.0.1
+npm install @silmaril-security/sdk@1.0.2
 ```
 
 Requires Node 20 or later.
@@ -67,7 +67,8 @@ AI SDK 7 applications require Node 22 or later and use the separate
 `adapters/vercel-v4` export documented below. The core SDK and its AI SDK 5/6
 adapter continue to support Node 20.
 
-Optional LangChain.js support:
+For optional LangChain.js support with `@langchain/openai`, use Node.js 22 or
+later:
 
 ```sh
 npm install @langchain/core @langchain/openai
@@ -547,7 +548,8 @@ history for the batch.
 
 ## Batch Classification
 
-Use `classifyBatch()` to classify multiple independent texts in one round-trip:
+Use `classifyBatch()` to classify up to 100 independent inputs in one call.
+Split larger workloads into batches of 100 or fewer inputs.
 
 ```ts
 import { Firewall, HookLabel } from "@silmaril-security/sdk";
@@ -820,13 +822,15 @@ without waiting for a Block verdict.
 
 ## LangChain.js
 
-Install the optional peer dependencies:
+Install the optional dependencies for the example below. The `@langchain/openai`
+provider requires Node.js 22 or later:
 
 ```sh
 npm install @langchain/core @langchain/openai
 ```
 
-Wrap a model or tool once, then reuse it across native threads:
+Wrap a model or tool once, then reuse it across native threads. This
+`@langchain/openai` example requires Node.js 22 or later:
 
 ```ts
 import { ChatOpenAI } from "@langchain/openai";
