@@ -128,6 +128,37 @@ describe("Firewall constructor", () => {
     );
   });
 
+  it.each([
+    "ftp://api.test.invalid/classify",
+    "file:///tmp/classify",
+    "ws://api.test.invalid/classify",
+    "https://api.test.invalid:0/classify",
+    "https://api.test.invalid:65536/classify",
+    "https://api.test.invalid:99999/classify",
+    "https://api.test.invalid:abc/classify",
+    "https://:443/classify",
+    "api.test.invalid/classify",
+    "/classify",
+  ])("rejects the unusable apiUrl %s at construction", (apiUrl) => {
+    expect(() => new Firewall({ apiKey: "sk-test", apiUrl })).toThrow(
+      /apiUrl must be an absolute HTTP or HTTPS URL/,
+    );
+  });
+
+  it.each([
+    { apiUrl: "http://api.test.invalid:8080/gateway/classify?stage=canary", base: "http://api.test.invalid:8080/gateway", query: "?stage=canary" },
+    { apiUrl: "https://api.test.invalid:65535/v2/classify/", base: "https://api.test.invalid:65535", query: "" },
+    { apiUrl: "http://[::1]:8080/gateway/classify?stage=canary", base: "http://[::1]:8080/gateway", query: "?stage=canary" },
+    { apiUrl: "https://[2001:db8::1]/classify", base: "https://[2001:db8::1]", query: "" },
+  ])("keeps the normalized path and query of $apiUrl", async ({ apiUrl, base, query }) => {
+    const { calls } = mockFetch([{ status: 200, body: decisions(allowed()) }]);
+    const fw = new Firewall({ apiKey: "sk-test", apiUrl });
+
+    await fw.classify("x");
+
+    expect(calls[0]!.url).toBe(`${base}/v2/classify${query}`);
+  });
+
   it("applies defaults for timeoutMs", () => {
     const fw = new Firewall({ apiKey: "sk-test", apiUrl: TEST_API_URL });
     expect(fw.apiUrl).toBe(TEST_API_URL);

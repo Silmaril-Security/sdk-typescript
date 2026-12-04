@@ -42,7 +42,7 @@ import type {
   Severity,
 } from "./types.js";
 
-export const SDK_VERSION = "1.0.2";
+export const SDK_VERSION = "1.0.3";
 export const DEFAULT_TIMEOUT_MS = 10_000;
 const VERSION_1_PATH = "/classify";
 const VERSION_2_PATH = "/v2/classify";
@@ -87,7 +87,29 @@ interface WireDecisions {
   readonly modes: readonly unknown[];
 }
 
+const INVALID_API_URL =
+  "Firewall: apiUrl must be an absolute HTTP or HTTPS URL with a host and a port from 1 to 65535";
+
+function validateApiUrl(apiUrl: string): void {
+  let url: URL;
+  try {
+    url = new URL(apiUrl);
+  } catch {
+    throw new Error(INVALID_API_URL);
+  }
+  // The URL parser already rejects non-numeric and out-of-range ports for HTTP(S).
+  // Port 0 parses but names no listening service.
+  if (
+    (url.protocol !== "http:" && url.protocol !== "https:") ||
+    url.hostname === "" ||
+    url.port === "0"
+  ) {
+    throw new Error(INVALID_API_URL);
+  }
+}
+
 function classifyEndpoints(apiUrl: string): ClassifyEndpoints {
+  validateApiUrl(apiUrl);
   const endpoint = (path: string): string => {
     const url = new URL(apiUrl);
     url.pathname = url.pathname.replace(/\/$/, "").replace(/\/(?:v2\/)?classify$/, "") + path;
@@ -729,6 +751,9 @@ export class Firewall {
           input.signal,
         ));
       }
+      // The caller may have aborted after the output check settled but before this
+      // continuation ran, while protect() was still pending.
+      callerSignal?.throwIfAborted();
       return result;
     } finally {
       caller.dispose();

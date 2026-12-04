@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.0.3
+
+- Reject an `apiUrl` that cannot be used for HTTP or HTTPS requests when
+  constructing `Firewall`: a scheme other than `http` or `https`, a missing
+  host, or a port of 0 or above 65535. Existing path prefixes, query strings,
+  and IPv6 hosts are unchanged.
+- `protect()` in `block` mode now rejects with the caller's reason when the
+  caller's `signal` aborts after the output check completes but before
+  `protect()` settles, instead of returning the result.
+
 ## 1.0.2
 
 - Document that the optional `@langchain/openai` examples require Node.js 22
