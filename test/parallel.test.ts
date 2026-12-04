@@ -119,6 +119,73 @@ describe("Firewall.protect caller cancellation", () => {
     await settleQueue();
   });
 
+  describe("caller abort around output-check completion", () => {
+    const TICKS = 16;
+
+    /**
+     * Abort the caller `ticks` microtasks after the output check returns its verdict.
+     * `observedSettled` is the first tick at which the public promise is seen settled; an
+     * observer needs one tick to see a settlement, so the tick before it is ambiguous.
+     */
+    async function abortAfterOutputCheck(ticks: number | undefined): Promise<{
+      outcome: unknown;
+      observedSettled: number | undefined;
+    }> {
+      const gated = gatedFirewall();
+      const controller = new AbortController();
+      const reason = new Error("caller went away");
+      const promise = gated.firewall.protect(async () => "generated", {
+        text: "prompt",
+        output: (result) => result,
+        signal: controller.signal,
+      });
+      let outcome: unknown;
+      let observedSettled: number | undefined;
+      let settled = false;
+      const observed = promise.then(
+        (value) => { outcome = value; settled = true; },
+        (error: unknown) => { outcome = error === reason ? "reason" : error; settled = true; },
+      );
+      await gated.arrived(1);
+      gated.calls[0]!.resolve();
+      await gated.arrived(2);
+      gated.calls[1]!.resolve();
+      for (let tick = 0; tick < TICKS; tick++) {
+        if (tick === ticks) {
+          controller.abort(reason);
+        }
+        if (settled && observedSettled === undefined) {
+          observedSettled = tick;
+        }
+        await Promise.resolve();
+      }
+      await observed;
+      await gated.firewall.flush();
+      expect(gated.calls.map((call) => call.text)).toEqual(["prompt", "generated"]);
+      return { outcome, observedSettled };
+    }
+
+    it.each(Array.from({ length: TICKS }, (_, ticks) => ticks))(
+      "rejects with the caller's reason when the caller aborts %i microtasks after the output check completes",
+      async (ticks) => {
+        const control = await abortAfterOutputCheck(undefined);
+        expect(control.outcome).toBe("generated");
+        const settledAt = control.observedSettled!;
+        expect(settledAt).toBeGreaterThan(1);
+
+        const { outcome } = await abortAfterOutputCheck(ticks);
+
+        if (ticks < settledAt - 1) {
+          expect(outcome).toBe("reason");
+        } else if (ticks >= settledAt) {
+          expect(outcome).toBe("generated");
+        } else {
+          expect(["reason", "generated"]).toContain(outcome);
+        }
+      },
+    );
+  });
+
   it("rejects an already aborted signal before starting the operation or a classification", async () => {
     const gated = gatedFirewall();
     const operation = vi.fn(async () => "answer");

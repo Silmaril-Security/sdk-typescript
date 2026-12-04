@@ -40,7 +40,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        node-version: ["20.x", "22.x", "24.x", "26.x"]
+        node-version: ["22.x", "24.x", "26.x"]
 
     steps:
       - name: Checkout
@@ -72,6 +72,54 @@ jobs:
 
       - name: Pack dry run
         run: npm pack --dry-run
+
+  # Node 20 is the supported floor for core consumers. The development providers
+  # (for example @langchain/openai) require Node 22, so this lane builds and packs
+  # on Node 22 and then installs the packed tarball, with its own dependencies
+  # only, and runs a core smoke test on Node 20. Keep this job's name stable: it
+  # is the check the Node 20 lane has always reported.
+  core-node20:
+    name: Node 20.x
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22 to build the package
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22.x"
+          cache: npm
+
+      - name: Install development dependencies
+        run: npm ci
+
+      - name: Build and pack
+        run: |
+          npm run build
+          mkdir -p "$RUNNER_TEMP/core-pack"
+          npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/core-pack"
+
+      - name: Set up Node.js 20 to consume the package
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20.x"
+
+      - name: Install the packed package with only its own dependencies
+        run: |
+          set -euo pipefail
+          node --version | grep -q '^v20\.'
+          consumer="$RUNNER_TEMP/core-consumer"
+          mkdir -p "$consumer"
+          cp scripts/test-core-package.mjs "$consumer/"
+          cd "$consumer"
+          npm init -y >/dev/null
+          npm install --ignore-scripts --engine-strict --no-audit --no-fund "$RUNNER_TEMP"/core-pack/*.tgz
+
+      - name: Test the core package on Node 20
+        working-directory: ${{ runner.temp }}/core-consumer
+        run: node test-core-package.mjs
 
   framework-compatibility:
     name: Framework ${{ matrix.framework }}
