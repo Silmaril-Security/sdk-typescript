@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.4
+
+- Return the caller's cancellation reason when a signal is already aborted.
+
 ## 1.0.3
 
 - Reject an `apiUrl` that cannot be used for HTTP or HTTPS requests when
