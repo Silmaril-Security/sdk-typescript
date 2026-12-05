@@ -688,6 +688,7 @@ export class Firewall {
   }
 
   async classify(text: string, options: ClassifyOptions = {}): Promise<BlockResult> {
+    options.signal?.throwIfAborted();
     const requestId = options.requestId ?? randomUUID();
     return this.classifySingle(sanitizeText(text), options, { requestId });
   }
@@ -812,6 +813,7 @@ export class Firewall {
     texts: readonly string[],
     options: ClassifyBatchOptions = {},
   ): Promise<BlockResult[]> {
+    options.signal?.throwIfAborted();
     if (texts.length === 0) {
       throw new Error("Firewall: texts must not be empty");
     }
