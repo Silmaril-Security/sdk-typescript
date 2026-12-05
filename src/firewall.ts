@@ -42,7 +42,7 @@ import type {
   Severity,
 } from "./types.js";
 
-export const SDK_VERSION = "1.0.3";
+export const SDK_VERSION = "1.0.4";
 export const DEFAULT_TIMEOUT_MS = 10_000;
 const VERSION_1_PATH = "/classify";
 const VERSION_2_PATH = "/v2/classify";
@@ -688,6 +688,7 @@ export class Firewall {
   }
 
   async classify(text: string, options: ClassifyOptions = {}): Promise<BlockResult> {
+    options.signal?.throwIfAborted();
     const requestId = options.requestId ?? randomUUID();
     return this.classifySingle(sanitizeText(text), options, { requestId });
   }
@@ -812,6 +813,7 @@ export class Firewall {
     texts: readonly string[],
     options: ClassifyBatchOptions = {},
   ): Promise<BlockResult[]> {
+    options.signal?.throwIfAborted();
     if (texts.length === 0) {
       throw new Error("Firewall: texts must not be empty");
     }

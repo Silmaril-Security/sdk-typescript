@@ -531,6 +531,19 @@ describe("Firewall.classify", () => {
     });
   });
 
+  it("rejects malformed reserved metadata before sending", async () => {
+    const { calls } = controlledFetch();
+    const fw = new Firewall({ apiKey: "sk-test", apiUrl: TEST_API_URL });
+
+    await expect(
+      fw.classify("hello", {
+        metadata: { silmaril: "invalid" },
+        signal: new AbortController().signal,
+      }),
+    ).rejects.toThrow(/metadata\.silmaril must be an object/);
+    expect(calls).toHaveLength(0);
+  });
+
   it("reports the requested mode and no mode when none is requested", async () => {
     const { calls } = mockFetch([{ status: 200, body: decisions(blocked()) }]);
     const fw = new Firewall({ apiKey: "sk-test", apiUrl: TEST_API_URL, mode: "shadow" });
@@ -1407,6 +1420,26 @@ describe("Firewall — cancellation", () => {
 
   afterEach(() => {
     globalThis.fetch = originalFetch;
+  });
+
+  it.each([
+    {
+      request: "classify metadata validation",
+      invoke: (fw: Firewall, signal: AbortSignal) =>
+        fw.classify("x", { metadata: { silmaril: "invalid" }, signal }),
+    },
+    {
+      request: "empty batch validation",
+      invoke: (fw: Firewall, signal: AbortSignal) =>
+        fw.classifyBatch([], { signal }),
+    },
+  ])("honors an already-aborted signal before $request", async ({ invoke }) => {
+    const { calls } = controlledFetch();
+    const fw = new Firewall({ apiKey: "sk-test", apiUrl: TEST_API_URL });
+    const reason = new Error("already gone");
+
+    await expect(invoke(fw, AbortSignal.abort(reason))).rejects.toBe(reason);
+    expect(calls).toHaveLength(0);
   });
 
   it("sends no request when the caller signal is already aborted", async () => {
