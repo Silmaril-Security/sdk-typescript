@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.5
+
+- Honor cancellation and attempt timeouts while reading and releasing terminal HTTP error bodies.
+
 ## 1.0.4
 
 - Return the caller's cancellation reason when a signal is already aborted.

@@ -1099,9 +1099,18 @@ describe("Firewall — error handling", () => {
     }
   });
 
-  it("caps API error bodies and keeps them out of the default message", async () => {
+  it.each(["text", "stream"] as const)("caps API error bodies (%s) and keeps them out of the default message", async (kind) => {
     const body = "x".repeat(ERROR_BODY_CAP + 1024);
-    mockFetch([{ status: 400, body }]);
+    const stream = kind === "stream" ? new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(body));
+      },
+    }) : undefined;
+    if (stream) {
+      globalThis.fetch = async () => new Response(stream, { status: 400 });
+    } else {
+      mockFetch([{ status: 400, body }]);
+    }
     const fw = new Firewall({ apiKey: "sk-test", apiUrl: TEST_API_URL });
     let caught: unknown;
     try {
@@ -1114,6 +1123,9 @@ describe("Firewall — error handling", () => {
     expect(err.body).toBe(body.slice(0, ERROR_BODY_CAP));
     expect(err.body).toHaveLength(ERROR_BODY_CAP);
     expect(err.message).not.toContain(body.slice(0, 128));
+    if (stream) {
+      expect(stream.locked).toBe(false);
+    }
   });
 
   it("parses malformed-input diagnostic details from JSON error bodies", async () => {
@@ -1681,6 +1693,74 @@ describe("Firewall — cancellation", () => {
     const error = await promise.catch((e: unknown) => e);
     expect(error).toBe(reason);
     expect(error).not.toBeInstanceOf(SilmarilApiError);
+  });
+
+  describe.each(["stream read", "stream cleanup", "text read"] as const)("stalled terminal error-body %s", (phase) => {
+    it.each(["caller abort", "attempt timeout"] as const)("settles on %s", async (kind) => {
+      vi.useFakeTimers();
+      let rejectCleanup!: (error: Error) => void;
+      const cleanup = new Promise<void>((_resolve, reject) => { rejectCleanup = reject; });
+      const neverReads = () => new Promise<never>(() => {});
+      const pull = vi.fn(neverReads);
+      const text = vi.fn(neverReads);
+      const cancel = vi.fn(() => cleanup);
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          if (phase === "stream cleanup") {
+            controller.enqueue(new Uint8Array(ERROR_BODY_CAP));
+          }
+        },
+        pull,
+        cancel,
+      }, { highWaterMark: 0 });
+      const response = phase === "text read"
+        ? { ok: false, status: 500, text }
+        : new Response(stream, { status: 500 });
+      const fetchMock = vi.fn<typeof fetch>(async () => response as Response);
+      globalThis.fetch = fetchMock;
+      try {
+        const timeoutMs = 100;
+        const fw = new Firewall({ apiKey: "sk-test", apiUrl: TEST_API_URL, timeoutMs });
+        const controller = new AbortController();
+        const reason = new Error("caller stopped during diagnostics");
+        const rejection = vi.fn<(error: unknown) => void>();
+        void fw.classify("x", { signal: controller.signal }).catch(rejection);
+
+        await vi.advanceTimersByTimeAsync(0);
+        const started = phase === "stream read" ? pull : phase === "stream cleanup" ? cancel : text;
+        expect(started).toHaveBeenCalledTimes(1);
+        expect(rejection).not.toHaveBeenCalled();
+
+        if (kind === "caller abort") {
+          controller.abort(reason);
+          await vi.advanceTimersByTimeAsync(0);
+        } else {
+          await vi.advanceTimersByTimeAsync(timeoutMs);
+          expect(controller.signal.aborted).toBe(false);
+        }
+
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        const attemptSignal = fetchMock.mock.calls[0]![1]!.signal!;
+        expect(attemptSignal.reason).toMatchObject({
+          name: kind === "caller abort" ? "Error" : "TimeoutError",
+        });
+        if (kind === "caller abort") {
+          expect(attemptSignal.reason).toBe(reason);
+        }
+        expect(rejection).toHaveBeenCalledTimes(1);
+        expect(rejection.mock.calls[0]![0]).toBe(attemptSignal.reason);
+        if (phase !== "text read") {
+          expect(cancel).toHaveBeenCalledTimes(1);
+          expect(stream.locked).toBe(false);
+          // A late cleanup failure must be handled even after the caller settled.
+          rejectCleanup(new Error("cleanup failed late"));
+          await vi.advanceTimersByTimeAsync(0);
+        }
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
   });
 
   it("keeps the timeout reason when the attempt times out during the body read", async () => {
