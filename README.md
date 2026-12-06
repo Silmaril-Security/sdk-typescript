@@ -35,10 +35,10 @@ This SDK is distributed as an npm package.
 npm install @silmaril-security/sdk
 ```
 
-After version 1.0.4 is published to npm, pin it for reproducible installs:
+After version 1.0.5 is published to npm, pin it for reproducible installs:
 
 ```sh
-npm install @silmaril-security/sdk@1.0.4
+npm install @silmaril-security/sdk@1.0.5
 ```
 
 Requires Node 20 or later.
@@ -268,7 +268,9 @@ try {
 Aborting stops the in-flight request or the 429 backoff wait and rejects with
 the signal's reason. An already-aborted signal rejects without sending a
 request. `signal` composes with `timeoutMs`, which still applies per attempt.
-`classifyBatch()` accepts the same option.
+Both caller cancellation and the attempt timeout apply while reading a
+terminal HTTP error body. If either fires, the call rejects without waiting
+for body cleanup to finish. `classifyBatch()` accepts the same `signal` option.
 
 Each worker thread owns its own client: construct a `Firewall` inside the
 thread instead of sharing one instance across `worker_threads` boundaries.

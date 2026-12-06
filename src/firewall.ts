@@ -42,7 +42,7 @@ import type {
   Severity,
 } from "./types.js";
 
-export const SDK_VERSION = "1.0.4";
+export const SDK_VERSION = "1.0.5";
 export const DEFAULT_TIMEOUT_MS = 10_000;
 const VERSION_1_PATH = "/classify";
 const VERSION_2_PATH = "/v2/classify";
@@ -441,12 +441,33 @@ function governanceDecisionFromResponse(value: unknown): GovernanceDecision {
   });
 }
 
-async function readCappedErrorBody(response: Response): Promise<string> {
+async function readCappedErrorBody(response: Response, signal: AbortSignal): Promise<string> {
   if (!response.body) {
-    return response.text().then((body) => body.slice(0, MAX_ERROR_BODY_BYTES)).catch(() => "");
+    return raceWithSignal(async () => {
+      try {
+        return (await response.text()).slice(0, MAX_ERROR_BODY_BYTES);
+      } catch {
+        return "";
+      }
+    }, signal);
   }
 
+  signal.throwIfAborted();
   const reader = response.body.getReader();
+  try {
+    return await raceWithSignal(() => readCappedErrorStream(reader), signal);
+  } finally {
+    // Cancel outstanding reads, but don't hold the lock or delay settlement
+    // on abort if the underlying stream's cleanup is still pending.
+    const cleanup = reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+    if (!signal.aborted) {
+      await raceWithSignal(() => cleanup, signal);
+    }
+  }
+}
+
+async function readCappedErrorStream(reader: ReadableStreamDefaultReader<Uint8Array>): Promise<string> {
   const chunks: Uint8Array[] = [];
   let remaining = MAX_ERROR_BODY_BYTES;
   try {
@@ -467,8 +488,6 @@ async function readCappedErrorBody(response: Response): Promise<string> {
     }
   } catch {
     return "";
-  } finally {
-    await reader.cancel().catch(() => undefined);
   }
 
   const total = chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
@@ -496,8 +515,8 @@ async function releaseDiscardedResponseBody(response: Response): Promise<void> {
   }
 }
 
-/** Cleanup must not postpone caller cancellation or an attempt timeout. */
-async function discardResponseBody(response: Response, signal: AbortSignal): Promise<void> {
+/** Body work must not postpone caller cancellation or an attempt timeout. */
+async function raceWithSignal<T>(work: () => Promise<T>, signal: AbortSignal): Promise<T> {
   signal.throwIfAborted();
   let onAbort!: () => void;
   const aborted = new Promise<never>((_resolve, reject) => {
@@ -505,7 +524,7 @@ async function discardResponseBody(response: Response, signal: AbortSignal): Pro
     signal.addEventListener("abort", onAbort, { once: true });
   });
   try {
-    await Promise.race([releaseDiscardedResponseBody(response), aborted]);
+    return await Promise.race([aborted, (async () => work())()]);
   } finally {
     signal.removeEventListener("abort", onAbort);
   }
@@ -937,9 +956,8 @@ export class Firewall {
         });
         if (response.status !== 429 || attempt === maxRetries) {
           if (!response.ok) {
-            const errorBody = await readCappedErrorBody(response);
-            // The capped read swallows its own failures, so an abort during it
-            // would otherwise be reported as a plain API error.
+            const errorBody = await readCappedErrorBody(response, attemptSignal.signal);
+            // Cancellation can land just as the read or cleanup finishes.
             attemptSignal.signal.throwIfAborted();
             throw new SilmarilApiError({
               status: response.status,
@@ -952,7 +970,7 @@ export class Firewall {
             attemptSignal.signal,
           );
         }
-        await discardResponseBody(response, attemptSignal.signal);
+        await raceWithSignal(() => releaseDiscardedResponseBody(response), attemptSignal.signal);
       } finally {
         attemptSignal.dispose();
       }
