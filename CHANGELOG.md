@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.6
+
+- Patch dependencies used by the TypeScript SDK development toolchain.
+
 ## 1.0.5
 
 - Honor cancellation and attempt timeouts while reading and releasing terminal HTTP error bodies.
