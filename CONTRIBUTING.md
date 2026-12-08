@@ -6,9 +6,9 @@ terms in [LICENSE](LICENSE) and the repository's contribution process.
 
 ## Development
 
-The SDK supports Node 20 or later. The full development suite needs Node 22 or
-later, because development dependencies such as `@langchain/openai` declare
-Node 22 as their minimum.
+The installed SDK supports Node 20 or later. For the full development suite,
+use Node 22.13.0 or later in the 22.x line, or Node 24 or later. The locked
+ESLint toolchain requires these versions alongside the development providers.
 
 CI runs the full suite on Node 22, 24, and 26. Node 20, the supported floor for
 core consumers, is checked by building and packing the SDK on Node 22, then
@@ -27,8 +27,8 @@ npm run test:package
 npm pack --dry-run
 ```
 
-Run these on Node 22 or later. To check the Node 20 core path locally, build
-and pack on Node 22, then switch to Node 20, install the tarball into an empty
+To check the Node 20 core path locally, build and pack on Node 22.13.0 or later
+in the 22.x line, then switch to Node 20 and install the tarball into an empty
 directory with `npm install --engine-strict <tarball>`, copy
 `scripts/test-core-package.mjs` there, and run it with `node`.
 
