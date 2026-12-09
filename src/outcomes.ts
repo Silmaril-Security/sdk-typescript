@@ -17,6 +17,26 @@ export const Outcome = {
 
 export type KnownHarmfulOutcome = (typeof Outcome)[keyof typeof Outcome];
 
+/** The built-in security outcomes. A rule for one takes `hooks` and `handler`, never a `prompt`. */
+export const SECURITY_OUTCOMES = [
+  Outcome.InformationDisclosure,
+  Outcome.SecretExposure,
+  Outcome.ControlAbuse,
+  Outcome.SystemCompromise,
+  Outcome.ServiceDisruption,
+] as const;
+
+export type SecurityOutcome = (typeof SECURITY_OUTCOMES)[number];
+
+/** Slugs a custom outcome can never use. */
+export const RESERVED_OUTCOMES = [
+  ...SECURITY_OUTCOMES,
+  "benign",
+  "clean",
+  Outcome.Abuse,
+  "constructor",
+] as const;
+
 export const HARMFUL_OUTCOMES = [
   Outcome.InformationDisclosure,
   Outcome.SecretExposure,

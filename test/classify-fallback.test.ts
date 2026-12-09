@@ -24,7 +24,12 @@ const VERSION_1_BLOCK = {
   primary_outcome: "secret_exposure",
   outcome_scores: { secret_exposure: 0.75 },
 };
-const ADAPTED_BLOCK = { action: "block", source: "model", outcome: "secret_exposure" };
+const ADAPTED_BLOCK = {
+  action: "block",
+  source: "model",
+  outcome: "secret_exposure",
+  outcomes: ["secret_exposure"],
+};
 
 interface RuntimeCall {
   readonly url: string;

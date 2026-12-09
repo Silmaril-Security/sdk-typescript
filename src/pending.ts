@@ -4,6 +4,8 @@
 
 import { AsyncLocalStorage } from "node:async_hooks";
 
+import { isOutcomesCompatibilityError } from "./exceptions.js";
+
 export const DEFAULT_MAX_CONCURRENT = 32;
 export const DEFAULT_MAX_QUEUED = 64;
 const BACKGROUND_RETRIES = 1;
@@ -50,6 +52,7 @@ export class PendingVerdicts {
   private readonly depths = new Map<string, number>();
   private readonly outstanding = new Set<Promise<unknown>>();
   private readonly waiting: Array<() => void> = [];
+  private unevaluated: Error | undefined;
   private running = 0;
   private background = 0;
 
@@ -82,14 +85,26 @@ export class PendingVerdicts {
     pending.then(release, release);
     return pending.catch((error: unknown) => {
       reportBackground("background classification failed", error);
+      if (isOutcomesCompatibilityError(error)) {
+        this.unevaluated = error;
+      }
       return undefined;
     });
   }
 
-  /** Wait until every classification started so far has finished. */
+  /**
+   * Wait until every classification started so far has finished. Rejects once
+   * with a background classification's `OutcomesCompatibilityError`, which
+   * nothing else would surface.
+   */
   async drain(): Promise<void> {
     while (this.outstanding.size > 0) {
       await Promise.allSettled([...this.outstanding]);
+    }
+    const unevaluated = this.unevaluated;
+    this.unevaluated = undefined;
+    if (unevaluated !== undefined) {
+      throw unevaluated;
     }
   }
 

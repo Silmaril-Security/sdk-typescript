@@ -6,6 +6,7 @@ import { randomUUID } from "node:crypto";
 import { createMiddleware, type FirewallMiddleware } from "./adapters/vercel.js";
 import {
   FirewallBlockedException,
+  OutcomesCompatibilityError,
   ReviewCompatibilityError,
   SilmarilApiError,
 } from "./exceptions.js";
@@ -20,6 +21,7 @@ import {
   retryBudget,
   validateLimit,
 } from "./pending.js";
+import { mergeOutcomes, rulesFor, runHandlers, wireOutcomes, type Rules } from "./rules.js";
 import { sanitizeText } from "./sanitization.js";
 import { Remembered } from "./verdicts.js";
 import { isPythonNonblankString } from "./validation.js";
@@ -37,12 +39,13 @@ import type {
   LangChainAdapterOptions,
   LangChainFirewallHandler,
   MiddlewareOptions,
+  Outcomes,
   ProtectOptions,
   ReviewLevel,
   Severity,
 } from "./types.js";
 
-export const SDK_VERSION = "1.0.8";
+export const SDK_VERSION = "1.1.0";
 export const DEFAULT_TIMEOUT_MS = 10_000;
 const VERSION_1_PATH = "/classify";
 const VERSION_2_PATH = "/v2/classify";
@@ -65,6 +68,7 @@ interface SingleClassifyPayload {
   tool_name?: string;
   metadata?: ClassificationMetadata;
   resource?: Record<string, string>;
+  outcomes?: Record<string, string>;
 }
 
 interface BatchClassifyPayload {
@@ -168,13 +172,27 @@ function surfaced<K extends string, V extends string = string>(
   return typeof value === "string" ? ({ [key]: value } as { readonly [P in K]: V }) : {};
 }
 
+function outcomesFromDecision(value: unknown): { readonly outcomes?: readonly string[] } {
+  if (value === undefined || value === null) {
+    return {};
+  }
+  if (!Array.isArray(value) || !value.every((outcome) => typeof outcome === "string")) {
+    throw new Error("Firewall: response result outcomes must be an array of strings or null");
+  }
+  return { outcomes: Object.freeze([...value]) as readonly string[] };
+}
+
 function blockResultFromDecision(
   decision: unknown,
   mode: FirewallMode | undefined,
   review: ReviewLevel | undefined,
+  outcomesSent: boolean,
 ): BlockResult {
   if (!isRecord(decision) || typeof decision.action !== "string") {
     throw new Error("Firewall: response result action must be a string");
+  }
+  if (outcomesSent && !Object.hasOwn(decision, "outcomes")) {
+    throw new OutcomesCompatibilityError("the response has no outcomes field");
   }
   return Object.freeze({
     action: decision.action === "allow" ? "allow" : "block",
@@ -182,6 +200,7 @@ function blockResultFromDecision(
     ...surfaced<"confidence", Confidence>("confidence", decision.confidence),
     ...surfaced<"severity", Severity>("severity", decision.severity),
     ...surfaced("outcome", decision.outcome),
+    ...outcomesFromDecision(decision.outcomes),
     ...(decision.governance === undefined || decision.governance === null
       ? {}
       : { governance: governanceDecisionFromResponse(decision.governance) }),
@@ -196,6 +215,7 @@ export function blockResultsFromResponse(
   inputCount: number,
   requestedMode?: FirewallMode,
   requestedReview?: ReviewLevel,
+  outcomesSent = false,
 ): BlockResult[] {
   verifyReviewAcknowledgement(isRecord(body) ? body.review : undefined, requestedReview);
   const { results, modes } = wireDecisions(body);
@@ -208,7 +228,7 @@ export function blockResultsFromResponse(
     );
   }
   return results.map((decision, index) =>
-    blockResultFromDecision(decision, resolveMode(modes[index], requestedMode), requestedReview)
+    blockResultFromDecision(decision, resolveMode(modes[index], requestedMode), requestedReview, outcomesSent)
   );
 }
 
@@ -243,12 +263,14 @@ function adaptVersion1Prediction(prediction: Record<string, unknown>): Record<st
   const hasOutcome = modelBlocks
     && isRecord(prediction.outcome_scores)
     && Object.keys(prediction.outcome_scores).length > 0;
+  const outcome = hasOutcome ? prediction.primary_outcome ?? null : null;
   return {
     action: blocks ? "block" : "allow",
     source: modelBlocks ? "model" : blocks ? "governance" : null,
     confidence: null,
     severity: null,
-    outcome: hasOutcome ? prediction.primary_outcome ?? null : null,
+    outcome,
+    outcomes: outcome === null ? null : [outcome],
     governance: prediction.governance ?? null,
     model_id: prediction.model_id ?? null,
   };
@@ -282,6 +304,7 @@ function outputRequest(input: ClassifyOptions): ClassifyOptions {
     ...(input.review === undefined ? {} : { review: input.review }),
     ...(input.metadata === undefined ? {} : { metadata: input.metadata }),
     ...(input.signal === undefined ? {} : { signal: input.signal }),
+    ...(input.outcomes === undefined ? {} : { outcomes: input.outcomes }),
   };
 }
 
@@ -672,6 +695,7 @@ export class Firewall {
 
   private readonly headers: Readonly<Record<string, string>>;
   private readonly endpoints: ClassifyEndpoints;
+  private readonly outcomes: Outcomes<any> | undefined;
   private version1Only = false;
 
   constructor(options: FirewallOptions) {
@@ -696,6 +720,8 @@ export class Firewall {
     this.mode = validateMode(options.mode) ?? legacyMode(options.shadowMode);
     this.review = validateReview(options.review, "review");
     this.shadowMode = this.mode === "shadow";
+    mergeOutcomes(options.outcomes);
+    this.outcomes = options.outcomes;
     this.pending = new PendingVerdicts(
       validateLimit("maxConcurrent", options.maxConcurrent ?? DEFAULT_MAX_CONCURRENT),
       validateLimit("maxQueued", options.maxQueued ?? DEFAULT_MAX_QUEUED),
@@ -713,9 +739,19 @@ export class Firewall {
   }
 
   /**
+   * @internal The outcome rules for one call: the client's, then each later
+   * layer's, limited to those that apply to the call's hook.
+   */
+  rules(hook: HookLabel | undefined, ...layers: readonly (Outcomes<any> | undefined)[]): Rules {
+    return rulesFor(mergeOutcomes(this.outcomes, ...layers), hook);
+  }
+
+  /**
    * Run an operation while its input is classified and withhold a blocked result.
-   * The operation's signal aborts when a block arrives before it finishes, and
-   * when the caller's `signal` aborts at any point before `protect()` settles.
+   * In Block mode each triggered outcome's handler runs in order; one that returns
+   * without calling `next()` replaces the result. The operation's signal aborts
+   * when a block or a replacement arrives before it finishes, and when the
+   * caller's `signal` aborts at any point before `protect()` settles.
    */
   async protect<TResult>(
     operation: (signal: AbortSignal) => PromiseLike<TResult> | TResult,
@@ -748,30 +784,47 @@ export class Firewall {
       const input = snapshotRequest(request);
       const conversation = conversationId(input.metadata);
       const outputOptions = outputRequest(input);
-      const verdict = this.pending.submit(() => this.enforce(text, input), conversation, input.signal);
-      const [, result] = await caller.until(Promise.all([
-        verdict.catch((error: unknown) => {
-          controller.abort(error);
-          throw error;
-        }),
-        Promise.resolve().then(() => {
-          // The caller may have aborted after protect() returned its promise.
-          callerSignal?.throwIfAborted();
-          return operation(controller.signal);
-        }),
+      const started = Promise.resolve().then(() => {
+        // The caller may have aborted after protect() returned its promise.
+        callerSignal?.throwIfAborted();
+        return operation(controller.signal);
+      });
+      let joined = false;
+      const join = (): Promise<TResult> => {
+        joined = true;
+        return started;
+      };
+      const failed = new Promise<never>((_resolve, reject) => started.catch(reject));
+      const result = await caller.until(Promise.race([
+        failed,
+        this.pending.submit(() => this.classify(text, input), conversation, input.signal)
+          .then((verdict) => this.dispatch(verdict, text, input, controller.signal, join))
+          .catch((error: unknown) => {
+            controller.abort(error);
+            throw error;
+          }),
       ]));
       callerSignal?.throwIfAborted();
+      if (!joined) {
+        controller.abort(new DOMException("An outcome handler replaced the result", "AbortError"));
+        return result;
+      }
       if (output !== undefined) {
         const generated = caller.run(() => output(result));
         // The extractor may have aborted the caller.
         callerSignal?.throwIfAborted();
-        await caller.until(this.pending.submit(
-          () => this.enforce(generated, outputOptions),
-          conversation,
-          input.signal,
-        ));
+        const replaced = await caller.until(
+          this.pending.submit(() => this.classify(generated, outputOptions), conversation, input.signal)
+            .then((verdict) => this.dispatch(
+              verdict, generated, outputOptions, controller.signal, () => Promise.resolve(result),
+            )),
+        );
+        // The caller may have aborted after the output check settled but before this
+        // continuation ran, while protect() was still pending.
+        callerSignal?.throwIfAborted();
+        return replaced;
       }
-      // The caller may have aborted after the output check settled but before this
+      // The caller may have aborted after the input check settled but before this
       // continuation ran, while protect() was still pending.
       callerSignal?.throwIfAborted();
       return result;
@@ -815,19 +868,33 @@ export class Firewall {
     }
   }
 
-  private async enforce(text: string, options: ClassifyOptions): Promise<BlockResult> {
-    const result = await this.classify(text, options);
-    if (result.action !== "allow" && (result.mode ?? "block") === "block") {
-      throw new FirewallBlockedException({
-        promptText: text,
-        ...(options.hook === undefined ? {} : { hook: options.hook }),
-        ...(options.toolName === undefined ? {} : { toolName: options.toolName }),
-        result,
-      });
-    }
-    return result;
+  /** Enforce one verdict for `protect()`: run its handlers, ending in `proceed`. */
+  private dispatch<TResult>(
+    result: BlockResult,
+    text: string,
+    options: ClassifyOptions,
+    signal: AbortSignal,
+    proceed: () => Promise<TResult>,
+  ): Promise<TResult> {
+    return runHandlers(this.rules(options.hook, options.outcomes), {
+      result,
+      text,
+      signal,
+      ...(options.hook === undefined ? {} : { hook: options.hook }),
+      ...(options.toolName === undefined ? {} : { toolName: options.toolName }),
+      ...(options.metadata === undefined ? {} : { metadata: options.metadata }),
+      block: () => {
+        throw new FirewallBlockedException({
+          promptText: text,
+          ...(options.hook === undefined ? {} : { hook: options.hook }),
+          ...(options.toolName === undefined ? {} : { toolName: options.toolName }),
+          result,
+        });
+      },
+    }, proceed);
   }
 
+  /** @deprecated Send one `classify()` per input. Batches cannot carry custom outcomes. */
   async classifyBatch(
     texts: readonly string[],
     options: ClassifyBatchOptions = {},
@@ -917,12 +984,19 @@ export class Firewall {
     // resend the same logical event even if the caller mutates the objects it
     // passed in.
     const body = JSON.stringify(payload);
+    const outcomesSent = "outcomes" in payload;
     const decode = (response: unknown): BlockResult[] => blockResultsFromResponse(
       response,
       "texts" in payload ? payload.texts.length : 1,
       requestedMode,
       requestedReview,
+      outcomesSent,
     );
+    const unevaluated = (): OutcomesCompatibilityError =>
+      new OutcomesCompatibilityError("this deployment serves only version 1 of the classify API");
+    if (this.version1Only && outcomesSent) {
+      throw unevaluated();
+    }
     if (!this.version1Only) {
       try {
         return decode(await this.postWithRetry(this.endpoints.version2, body, callerSignal));
@@ -934,6 +1008,9 @@ export class Firewall {
     }
     const results = decode(await this.postWithRetry(this.endpoints.version1, body, callerSignal));
     this.version1Only = true;
+    if (outcomesSent) {
+      throw unevaluated();
+    }
     return results;
   }
 
@@ -1003,6 +1080,10 @@ export class Firewall {
     }
     if (options.governance?.resource !== undefined) {
       payload.resource = governanceResourceToWire(options.governance.resource);
+    }
+    const outcomes = wireOutcomes(this.rules(options.hook, options.outcomes));
+    if (outcomes !== undefined) {
+      payload.outcomes = outcomes;
     }
     payload.metadata = withSdkMetadata(options.metadata, {
       ...metadataInfo,

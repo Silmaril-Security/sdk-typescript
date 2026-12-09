@@ -50,6 +50,8 @@ export interface BlockResult {
   readonly confidence?: Confidence;
   readonly severity?: Severity;
   readonly outcome?: string;
+  /** Every outcome that triggered: built-in security outcomes first, then custom outcomes in declaration order. */
+  readonly outcomes?: readonly string[];
   readonly governance?: GovernanceDecision;
   readonly modelId?: string;
   /** Applied review selection acknowledged by the server; not proof that a judge executed. */
@@ -57,6 +59,47 @@ export interface BlockResult {
   /** Omitted when neither an explicit local override nor a version 1 response supplies a mode. */
   readonly mode?: FirewallMode;
 }
+
+/** What an outcome handler sees about the event that triggered its outcome. */
+export interface OutcomeContext<TResult = unknown> {
+  /** The triggered outcome this handler is running for. */
+  readonly outcome: string;
+  /** The verdict, with every triggered outcome on `result.outcomes`. */
+  readonly result: BlockResult;
+  readonly hook?: HookLabel;
+  readonly text: string;
+  readonly toolName?: string;
+  readonly toolInput?: unknown;
+  readonly metadata?: ClassificationMetadata;
+  /** Aborts when the protected call is cancelled or another handler ends it. */
+  readonly signal: AbortSignal;
+  /** Throws the `FirewallBlockedException` a rule without a handler throws. */
+  block(): never;
+  /** Framework adapters only: a native reply or tool denial that replaces the protected call's result. */
+  respond?(content: unknown): TResult;
+}
+
+/**
+ * Runs when its outcome triggers in Block mode. `next()` continues to the next
+ * triggered outcome and finally the protected call; returning without calling it
+ * replaces the result, and a thrown error reaches the caller unchanged.
+ */
+export type OutcomeHandler<TResult = unknown> = (
+  ctx: OutcomeContext<TResult>,
+  next: () => Promise<TResult>,
+) => PromiseLike<TResult> | TResult;
+
+export interface OutcomeRule<TResult = unknown> {
+  /** What the outcome means. Required for a custom outcome; not allowed on a built-in security outcome. */
+  prompt?: string;
+  /** Limits the rule to calls with one of these hooks. */
+  hooks?: readonly HookLabel[];
+  /** Defaults to `(ctx) => ctx.block()`. */
+  handler?: OutcomeHandler<TResult>;
+}
+
+/** Outcome rules by slug, in declaration order. A string is shorthand for `{ prompt }`. */
+export type Outcomes<TResult = unknown> = Readonly<Record<string, string | OutcomeRule<TResult>>>;
 
 export interface FirewallOptions {
   apiKey: string;
@@ -72,6 +115,8 @@ export interface FirewallOptions {
   maxConcurrent?: number;
   /** Unjoined background classifications kept per conversation. Default 64. */
   maxQueued?: number;
+  /** Custom outcomes and handlers for every call on this client. */
+  outcomes?: Outcomes<any>;
 }
 
 export type ClassificationMetadata = Readonly<Record<string, unknown>>;
@@ -91,9 +136,13 @@ export interface ClassifyOptions {
    * and rejects with the signal's reason; sibling calls are unaffected.
    */
   signal?: AbortSignal;
+  /** Outcomes for this call, added to the client's. `classify()` sends their prompts and runs no handler. */
+  outcomes?: Outcomes<any>;
 }
 
-export interface ProtectOptions<TResult> extends ClassifyOptions {
+export interface ProtectOptions<TResult> extends Omit<ClassifyOptions, "outcomes"> {
+  /** Outcomes for this call, added to the client's. A handler may return a `TResult` in place of the operation's. */
+  outcomes?: Outcomes<TResult>;
   /**
    * Cancels this `protect()` call only, at any point before it settles. Aborting
    * aborts the operation's signal and rejects with the signal's reason, even

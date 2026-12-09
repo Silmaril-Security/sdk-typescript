@@ -87,16 +87,49 @@ export class ReviewCompatibilityError extends Error {
 }
 
 export function isReviewCompatibilityError(error: unknown): error is ReviewCompatibilityError {
+  return hasBrand(error, REVIEW_COMPATIBILITY_ERROR_BRAND);
+}
+
+function hasBrand(error: unknown, brand: symbol): boolean {
   if ((typeof error !== "object" && typeof error !== "function") || error === null) {
     return false;
   }
   try {
-    return Object.getOwnPropertyDescriptor(
-      error,
-      REVIEW_COMPATIBILITY_ERROR_BRAND,
-    )?.value === true;
+    return Object.getOwnPropertyDescriptor(error, brand)?.value === true;
   } catch {
     return false;
+  }
+}
+
+const OUTCOMES_COMPATIBILITY_ERROR_BRAND = Symbol.for(
+  "@silmaril-security/sdk/OutcomesCompatibilityError",
+);
+
+/** Custom outcomes were sent to a deployment that did not evaluate them. */
+export class OutcomesCompatibilityError extends Error {
+  constructor(detail: string) {
+    super(`Silmaril outcomes compatibility error: ${detail}; the custom outcomes were not evaluated`);
+    this.name = "OutcomesCompatibilityError";
+    Object.defineProperty(this, OUTCOMES_COMPATIBILITY_ERROR_BRAND, {
+      value: true,
+      enumerable: false,
+      configurable: false,
+      writable: false,
+    });
+    Object.setPrototypeOf(this, OutcomesCompatibilityError.prototype);
+  }
+}
+
+export function isOutcomesCompatibilityError(error: unknown): error is OutcomesCompatibilityError {
+  return hasBrand(error, OUTCOMES_COMPATIBILITY_ERROR_BRAND);
+}
+
+/** An outcome handler misused `next`: called it twice, or with overrides this version does not support. */
+export class FirewallMiddlewareError extends Error {
+  constructor(message: string) {
+    super(`Firewall: ${message}`);
+    this.name = "FirewallMiddlewareError";
+    Object.setPrototypeOf(this, FirewallMiddlewareError.prototype);
   }
 }
 
