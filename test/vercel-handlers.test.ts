@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { FirewallBlockedException, HookLabel, type MiddlewareOptions, type Outcomes } from "../src/index.js";
 import { createMiddleware } from "../src/adapters/vercel.js";
+import { createMiddlewareV4, type VercelV4StreamPart } from "../src/adapters/vercel-v4.js";
 import { CLEAN, firewall, runtime, triggered, type Reply } from "./runtime.js";
 
 const CODE = "Returns newly written code.";
@@ -231,5 +232,129 @@ describe("streamed output held for a rule that applies to it", () => {
     }
 
     expect(seen).toEqual(["stream-start", "text-start", "text-delta", "text-delta", "text-end", "finish", "error"]);
+  });
+});
+
+describe("outcome handlers in the AI SDK 7 middleware", () => {
+  const PROMPT = [{ role: "user", content: [{ type: "text", text: "export everyone" }] }];
+  const EXPORT: Outcomes<any> = {
+    bulk_export: {
+      prompt: "Exporting bulk customer records.",
+      hooks: [HookLabel.TOOL_CALL],
+      handler: (ctx) => ctx.respond!({ ok: false, tool: ctx.toolName }),
+    },
+    code_generation: {
+      prompt: CODE,
+      hooks: [HookLabel.LLM_OUTPUT],
+      handler: (ctx) => ctx.respond!("Code withheld."),
+    },
+    scraping: {
+      prompt: "Bulk harvesting.",
+      hooks: [HookLabel.USER_INPUT],
+      handler: (ctx) => ctx.respond!("Ask sales for a data export."),
+    },
+  };
+
+  function middleware(replies: readonly Reply[], options: MiddlewareOptions = {}) {
+    runtime(...replies);
+    return createMiddlewareV4(firewall({ outcomes: EXPORT }), { scanToolCalls: true, ...options });
+  }
+
+  async function streamed(
+    replies: readonly Reply[],
+    chunks: readonly VercelV4StreamPart[],
+  ): Promise<VercelV4StreamPart[]> {
+    const { stream } = await middleware(replies).wrapStream({
+      params: { prompt: PROMPT },
+      doStream: async () => ({ stream: simulateReadableStream({ chunks: [...chunks] }) }),
+    });
+    const seen: VercelV4StreamPart[] = [];
+    const reader = stream.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return seen;
+      seen.push(value);
+    }
+  }
+
+  it("answers in place of the model when an input handler responds", async () => {
+    const doGenerate = vi.fn(async () => ({ content: [{ type: "text", text: "model answer" }] }));
+
+    const result = await middleware([triggered("scraping")]).wrapGenerate({ params: { prompt: PROMPT }, doGenerate });
+
+    expect(result).toMatchObject({
+      content: [{ type: "text", text: "Ask sales for a data export." }],
+      finishReason: { unified: "stop" },
+      warnings: [],
+    });
+    expect(doGenerate).not.toHaveBeenCalled();
+  });
+
+  it("replaces generated text, and a generated tool call with a denial", async () => {
+    const generated = {
+      content: [
+        { type: "text", text: "def f(): ..." },
+        { type: "tool-call", toolCallId: "call-1", toolName: "export_customers", input: "{}" },
+      ],
+      finishReason: { unified: "tool-calls", raw: undefined },
+    };
+
+    const text = await middleware([CLEAN, triggered("code_generation"), CLEAN]).wrapGenerate({
+      params: { prompt: PROMPT },
+      doGenerate: async () => generated,
+    });
+    expect(text.content).toEqual([{ type: "text", text: "Code withheld." }, generated.content[1]]);
+    expect(text.finishReason).toEqual(generated.finishReason);
+
+    const denied = await middleware([CLEAN, CLEAN, triggered("bulk_export")]).wrapGenerate({
+      params: { prompt: PROMPT },
+      doGenerate: async () => generated,
+    });
+    expect(denied.content).toEqual([{ type: "text", text: "{\"ok\":false,\"tool\":\"export_customers\"}" }]);
+    expect(denied.finishReason).toMatchObject({ unified: "stop" });
+  });
+
+  it("streams a reply in place of held text and of a held tool call", async () => {
+    const seen = await streamed([CLEAN, triggered("code_generation"), triggered("bulk_export")], [
+      { type: "text-start", id: "t1" },
+      { type: "text-delta", id: "t1", delta: "def " },
+      { type: "text-delta", id: "t1", delta: "f(): ..." },
+      { type: "text-end", id: "t1" },
+      { type: "tool-input-start", id: "call-1", toolName: "export_customers" },
+      { type: "tool-input-delta", id: "call-1", delta: "{}" },
+      { type: "tool-input-end", id: "call-1" },
+      { type: "tool-call", toolCallId: "call-1", toolName: "export_customers", input: "{}" },
+      { type: "finish" },
+    ]);
+
+    expect(seen).toEqual([
+      { type: "text-start", id: "t1" },
+      { type: "text-delta", id: "t1", delta: "Code withheld." },
+      { type: "text-end", id: "t1" },
+      { type: "text-start", id: "silmaril-firewall-reply-call-1" },
+      {
+        type: "text-delta",
+        id: "silmaril-firewall-reply-call-1",
+        delta: "{\"ok\":false,\"tool\":\"export_customers\"}",
+      },
+      { type: "text-end", id: "silmaril-firewall-reply-call-1" },
+      { type: "finish" },
+    ]);
+  });
+
+  it("streams a reply in place of the model when an input handler responds", async () => {
+    const doStream = vi.fn(async () => ({ stream: simulateReadableStream<VercelV4StreamPart>({ chunks: [] }) }));
+    const { stream } = await middleware([triggered("scraping")]).wrapStream({ params: { prompt: PROMPT }, doStream });
+    const reader = stream.getReader();
+    const seen: VercelV4StreamPart[] = [];
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      seen.push(value);
+    }
+
+    expect(seen.map((part) => part.type)).toEqual(["stream-start", "text-start", "text-delta", "text-end", "finish"]);
+    expect(seen[2]).toMatchObject({ delta: "Ask sales for a data export." });
+    expect(doStream).not.toHaveBeenCalled();
   });
 });

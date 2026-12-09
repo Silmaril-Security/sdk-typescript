@@ -118,3 +118,38 @@ export function replyText(content: unknown): string {
     return String(content);
   }
 }
+
+export interface WrappedModel {
+  readonly specificationVersion?: string;
+}
+
+export const REPLY_TEXT_ID = "silmaril-firewall-reply";
+
+/** The finish reason and empty usage of a reply no model produced, in the model's specification version. */
+export function replyEnding(model: WrappedModel | undefined): { finishReason: unknown; usage: unknown } {
+  return model?.specificationVersion === "v2"
+    ? {
+      finishReason: "stop",
+      usage: { inputTokens: undefined, outputTokens: undefined, totalTokens: undefined },
+    }
+    : {
+      finishReason: { unified: "stop", raw: undefined },
+      usage: {
+        inputTokens: { total: undefined, noCache: undefined, cacheRead: undefined, cacheWrite: undefined },
+        outputTokens: { total: undefined, text: undefined, reasoning: undefined },
+      },
+    };
+}
+
+export function replyStream(model: WrappedModel | undefined, text: string): ReadableStream<unknown> {
+  return new ReadableStream<unknown>({
+    start(controller): void {
+      controller.enqueue({ type: "stream-start", warnings: [] });
+      controller.enqueue({ type: "text-start", id: REPLY_TEXT_ID });
+      controller.enqueue({ type: "text-delta", id: REPLY_TEXT_ID, delta: text });
+      controller.enqueue({ type: "text-end", id: REPLY_TEXT_ID });
+      controller.enqueue({ type: "finish", ...replyEnding(model) });
+      controller.close();
+    },
+  });
+}

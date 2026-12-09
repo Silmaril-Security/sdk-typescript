@@ -11,8 +11,16 @@ import type { Firewall } from "../firewall.js";
 import { FirewallBlockedException } from "../exceptions.js";
 import { HookLabel } from "../hooks.js";
 import { validateMode } from "../modes.js";
-import { alongside, reportBackground } from "../pending.js";
-import type { BlockResult, MiddlewareOptions } from "../types.js";
+import { alongside } from "../pending.js";
+import type { MiddlewareOptions } from "../types.js";
+import {
+  REPLY_TEXT_ID,
+  createEnforcer,
+  replyEnding,
+  replyStream,
+  replyText,
+  type Check,
+} from "./enforce.js";
 import { abortUpstream, linkUpstream } from "./upstream.js";
 
 export const DEFAULT_V4_MAX_BUFFERED_BYTES = 1_048_576;
@@ -97,16 +105,11 @@ export interface FirewallMiddlewareV4 {
   ) => Promise<TResult>;
 }
 
-interface StepContext {
-  readonly toolName?: string;
-  readonly toolCallId?: string;
-}
-
 interface QueueEntry {
   readonly part: VercelV4StreamPart;
   readonly size: number;
   status: "pending" | "approved" | "dropped";
-  replacement?: VercelV4StreamPart;
+  replacement?: readonly VercelV4StreamPart[];
 }
 
 interface StreamSegment {
@@ -281,99 +284,47 @@ export function createMiddlewareV4(
     "maxBufferedParts",
   );
 
-  const classifyOrBlock = async (
-    text: string,
-    hook: HookLabel,
-    context: StepContext = {},
-    signal?: AbortSignal,
-  ): Promise<void> => {
-    if (!text.trim()) return;
-    const request = {
-      hook,
-      ...(context.toolName === undefined ? {} : { toolName: context.toolName }),
-      ...(requestedMode === undefined ? {} : { mode: requestedMode }),
-      ...(options.outcomes === undefined ? {} : { outcomes: options.outcomes }),
-    };
-    if (background) {
-      void firewall.observe(text, request).then((result) => {
-        if (result !== undefined) report(result, text, hook, context);
-      }).catch((error: unknown) => reportBackground("onClassify callback threw", error));
-      return;
-    }
-    const classify = (): Promise<BlockResult> => firewall.classify(text, { ...request, ...(signal === undefined ? {} : { signal }) });
-    report(await (parallel ? firewall.pending.submit(classify, undefined, signal) : classify()), text, hook, context);
-  };
+  const enforce = createEnforcer(firewall, options, { mode: requestedMode, background, parallel });
 
-  const report = (result: BlockResult, text: string, hook: HookLabel, context: StepContext): void => {
-    const blocked = result.action !== "allow";
-    const effectiveMode = requestedMode ?? result.mode ?? "block";
-    const event = {
-      hook,
-      ...(context.toolName === undefined ? {} : { toolName: context.toolName }),
-      ...(context.toolCallId === undefined ? {} : { toolCallId: context.toolCallId }),
-      text,
-      result,
-      blocked,
-      mode: effectiveMode,
-      shadowMode: effectiveMode === "shadow",
-    };
-    options.onClassify?.(event);
-    if (!blocked || effectiveMode !== "block") return;
+  /** Resolves with a handler's reply, or undefined when the text passes; rejects when it is blocked. */
+  const replyOrBlock = async (check: Check, signal?: AbortSignal): Promise<string | undefined> => (
+    await enforce<{ readonly reply?: string }>(
+      [check],
+      async () => ({}),
+      (content) => ({ reply: replyText(content) }),
+      signal,
+    )
+  ).reply;
 
-    const error = new FirewallBlockedException({
-      promptText: text,
-      hook,
-      ...(context.toolName === undefined ? {} : { toolName: context.toolName }),
-      ...(context.toolCallId === undefined ? {} : { toolCallId: context.toolCallId }),
-      result,
-    });
-    options.onBlocked?.(error);
-    throw error;
-  };
-
-  const scanPrompt = async (
-    prompt: ReadonlyArray<V4PromptMessage>,
-    signal?: AbortSignal,
-  ): Promise<void> => {
+  const promptChecks = (prompt: ReadonlyArray<V4PromptMessage>): Check[] => {
     // A tool turn can contain several adjacent tool messages. Scan every result
     // in that latest turn while retaining each call's name and ID.
-    const toolTurnResults: Array<{
-      text: string;
-      toolName: string;
-      toolCallId: string;
-    }> = [];
+    const toolTurnResults: Check[] = [];
     for (let index = prompt.length - 1; index >= 0; index--) {
       const message = prompt[index]!;
-      const results = promptToolResults(message);
-      toolTurnResults.unshift(...results);
+      toolTurnResults.unshift(
+        ...promptToolResults(message).map((result) => ({ ...result, hook: HookLabel.TOOL_RESPONSE })),
+      );
       if (message.role.toLowerCase() !== "tool") break;
     }
     if (toolTurnResults.length > 0) {
-      for (const result of toolTurnResults) {
-        await classifyOrBlock(result.text, HookLabel.TOOL_RESPONSE, result, signal);
-      }
-      return;
+      return toolTurnResults;
     }
-
     for (let index = prompt.length - 1; index >= 0; index--) {
       const message = prompt[index]!;
       if (message.role.toLowerCase() !== "user") continue;
       const text = promptText(message);
-      if (text.trim()) {
-        await classifyOrBlock(text, HookLabel.USER_INPUT, {}, signal);
-      }
-      return;
+      return text.trim() ? [{ text, hook: HookLabel.USER_INPUT }] : [];
     }
+    return [];
   };
 
-  const scanGenerateResult = async (
-    result: VercelV4GenerateResult,
-    signal?: AbortSignal,
-  ): Promise<void> => {
+  const resultChecks = (result: VercelV4GenerateResult): Check[] => {
+    const checks: Check[] = [];
     let text = "";
-    const flushText = async (): Promise<void> => {
+    const flushText = (): void => {
       if (scanOutput && text) {
-        await classifyOrBlock(text, HookLabel.LLM_OUTPUT, {}, signal);
+        checks.push({ text, hook: HookLabel.LLM_OUTPUT });
       }
       text = "";
     };
@@ -388,35 +339,46 @@ export function createMiddlewareV4(
         && typeof part.toolName === "string"
         && typeof part.toolCallId === "string"
       ) {
-        await flushText();
-        const input = typeof part.input === "string"
-          ? part.input
-          : stringifyValue(part.input);
-        await classifyOrBlock(input, HookLabel.TOOL_CALL, {
+        flushText();
+        checks.push({
+          text: typeof part.input === "string" ? part.input : stringifyValue(part.input),
+          hook: HookLabel.TOOL_CALL,
           toolName: part.toolName,
           toolCallId: part.toolCallId,
-        }, signal);
+          toolInput: part.input,
+        });
       }
     }
-    await flushText();
+    flushText();
+    return checks;
+  };
+
+  /** The model's result with a handler's reply in place of its text or, for a tool call, of its whole turn. */
+  const withReply = <TResult extends VercelV4GenerateResult>(result: TResult, text: string, check: Check): TResult => {
+    const dropsToolCalls = check.hook === HookLabel.TOOL_CALL;
+    const kept = result.content.filter(
+      (part) => part.type !== "text" && !(dropsToolCalls && part.type === "tool-call"),
+    );
+    return {
+      ...result,
+      content: [{ type: "text", text }, ...kept],
+      ...(dropsToolCalls ? { finishReason: replyEnding(undefined).finishReason } : {}),
+    };
   };
 
   const guarded = async <T>(
     params: VercelV4CallOptions,
     run: () => PromiseLike<T>,
+    respond: (content: unknown) => T,
     discard?: (result: T) => void,
   ): Promise<T> => {
     if (!scanInput) return run();
-    if (parallel) {
-      return alongside(
-        (join) => scanPrompt(params.prompt, params.abortSignal).then(join),
-        run,
-        discard,
-        (reason) => abortUpstream(params, reason),
-      );
-    }
-    await scanPrompt(params.prompt, params.abortSignal);
-    return run();
+    const decide = (proceed: () => Promise<T>): Promise<T> => enforce(
+      promptChecks(params.prompt), proceed, respond, params.abortSignal,
+    );
+    return parallel
+      ? alongside(decide, run, discard, (reason) => abortUpstream(params, reason))
+      : decide(async () => run());
   };
 
   return {
@@ -430,20 +392,48 @@ export function createMiddlewareV4(
       params,
       doGenerate,
     }: WrapGenerateArgs<TResult>): Promise<TResult> {
-      const result = await guarded(params, doGenerate);
-      await scanGenerateResult(result, params.abortSignal);
-      return result;
+      let generated = false;
+      const result = await guarded(
+        params,
+        async () => {
+          const result = await doGenerate();
+          generated = true;
+          return result;
+        },
+        (content) => ({
+          content: [{ type: "text", text: replyText(content) }],
+          ...replyEnding(undefined),
+          warnings: [],
+        }) as unknown as TResult,
+      );
+      if (!generated) return result;
+      return enforce(
+        resultChecks(result),
+        async () => result,
+        (content, check) => withReply(result, replyText(content), check),
+        params.abortSignal,
+      );
     },
 
     async wrapStream<TResult extends V4StreamResult>({
       params,
       doStream,
     }: WrapStreamArgs<TResult>): Promise<TResult> {
-      const result = await guarded(params, doStream, (started) => {
-        void started.stream.cancel().catch(() => undefined);
-      });
+      let streamed = false;
+      const result = await guarded(
+        params,
+        async () => {
+          const started = await doStream();
+          streamed = true;
+          return started;
+        },
+        (content) => ({ stream: replyStream(undefined, replyText(content)) }) as unknown as TResult,
+        (started) => {
+          void started.stream.cancel().catch(() => undefined);
+        },
+      );
 
-      if (!scanOutput && !scanToolCalls) return result;
+      if (!streamed || (!scanOutput && !scanToolCalls)) return result;
 
       const textStreams = new Map<string, StreamSegment>();
       const toolStreams = new Map<string, ToolStreamSegment>();
@@ -509,7 +499,7 @@ export function createMiddlewareV4(
             queueHead++;
             queuedBytes -= entry.size;
             if (entry.replacement !== undefined) {
-              controller.enqueue(entry.replacement);
+              entry.replacement.forEach((part) => controller.enqueue(part));
             } else if (entry.status === "approved") {
               controller.enqueue(entry.part);
             }
@@ -533,7 +523,35 @@ export function createMiddlewareV4(
           entry.status = error === undefined ? "approved" : "dropped";
         }
         if (error !== undefined && segment.entries.length > 0) {
-          segment.entries[0]!.replacement = { type: "error", error };
+          segment.entries[0]!.replacement = [{ type: "error", error }];
+        }
+      };
+
+      const replyInText = (segment: StreamSegment, text: string): void => {
+        let replied = false;
+        for (const entry of segment.entries) {
+          if (entry.part.type !== "text-delta") continue;
+          if (replied) {
+            entry.status = "dropped";
+          } else {
+            entry.replacement = [{ ...entry.part, delta: text }];
+            replied = true;
+          }
+        }
+      };
+
+      const replyInsteadOfTool = (segment: ToolStreamSegment, text: string): void => {
+        const id = `${REPLY_TEXT_ID}-${segment.id}`;
+        segment.entries.forEach((entry) => {
+          entry.status = "dropped";
+        });
+        const first = segment.entries[0];
+        if (first !== undefined) {
+          first.replacement = [
+            { type: "text-start", id },
+            { type: "text-delta", id, delta: text },
+            { type: "text-end", id },
+          ];
         }
       };
 
@@ -541,13 +559,12 @@ export function createMiddlewareV4(
         segment: StreamSegment,
       ): Promise<boolean> => {
         try {
-          await classifyOrBlock(
-            segment.deltas.join(""),
-            HookLabel.LLM_OUTPUT,
-            {},
+          const reply = await replyOrBlock(
+            { text: segment.deltas.join(""), hook: HookLabel.LLM_OUTPUT },
             params.abortSignal,
           );
           resolveSegment(segment, undefined);
+          if (reply !== undefined) replyInText(segment, reply);
           return false;
         } catch (error) {
           if (!(error instanceof FirewallBlockedException)) throw error;
@@ -562,14 +579,14 @@ export function createMiddlewareV4(
         const input = segment.deltas.join("");
         const fingerprint = await inputFingerprint(finalInputBytes(segment));
         try {
-          await classifyOrBlock(
-            input,
-            HookLabel.TOOL_CALL,
-            { toolName: segment.toolName, toolCallId: segment.id },
+          const reply = await replyOrBlock(
+            { text: input, hook: HookLabel.TOOL_CALL, toolName: segment.toolName, toolCallId: segment.id, toolInput: input },
             params.abortSignal,
           );
           resolveSegment(segment, undefined);
-          return { blocked: false, fingerprint };
+          if (reply === undefined) return { blocked: false, fingerprint };
+          replyInsteadOfTool(segment, reply);
+          return { blocked: true, fingerprint };
         } catch (error) {
           if (!(error instanceof FirewallBlockedException)) throw error;
           resolveSegment(segment, error);

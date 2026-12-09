@@ -7,7 +7,14 @@ import { HookLabel } from "../hooks.js";
 import { validateMode } from "../modes.js";
 import { alongside } from "../pending.js";
 import type { MiddlewareOptions } from "../types.js";
-import { createEnforcer, replyText, type Check } from "./enforce.js";
+import {
+  createEnforcer,
+  replyEnding,
+  replyStream,
+  replyText,
+  type Check,
+  type WrappedModel,
+} from "./enforce.js";
 import { abortUpstream, linkUpstream } from "./upstream.js";
 
 interface VercelContentPart {
@@ -40,10 +47,6 @@ interface VercelGenerateResult {
   content?: ReadonlyArray<VercelContentPart & VercelToolCall>;
 }
 
-interface WrappedModel {
-  readonly specificationVersion?: string;
-}
-
 interface WrapGenerateArgs<TResult extends VercelGenerateResult & Record<string, unknown>> {
   params: { prompt?: ReadonlyArray<VercelPromptMessage> } & Record<string, unknown>;
   doGenerate: () => PromiseLike<TResult>;
@@ -65,7 +68,6 @@ interface StreamPart {
 }
 
 const MAX_HELD_OUTPUT_BYTES = 1_048_576;
-const REPLY_TEXT_ID = "silmaril-firewall-reply";
 
 function stringifyToolValue(value: unknown): string {
   if (value === null || value === undefined) {
@@ -150,35 +152,6 @@ function findLastUserMessage(
     }
   }
   return undefined;
-}
-
-/** The finish reason and empty usage of a reply no model produced, in the model's specification version. */
-function replyEnding(model: WrappedModel | undefined): { finishReason: unknown; usage: unknown } {
-  return model?.specificationVersion === "v2"
-    ? {
-      finishReason: "stop",
-      usage: { inputTokens: undefined, outputTokens: undefined, totalTokens: undefined },
-    }
-    : {
-      finishReason: { unified: "stop", raw: undefined },
-      usage: {
-        inputTokens: { total: undefined, noCache: undefined, cacheRead: undefined, cacheWrite: undefined },
-        outputTokens: { total: undefined, text: undefined, reasoning: undefined },
-      },
-    };
-}
-
-function replyStream(model: WrappedModel | undefined, text: string): ReadableStream<unknown> {
-  return new ReadableStream<unknown>({
-    start(controller): void {
-      controller.enqueue({ type: "stream-start", warnings: [] });
-      controller.enqueue({ type: "text-start", id: REPLY_TEXT_ID });
-      controller.enqueue({ type: "text-delta", id: REPLY_TEXT_ID, delta: text });
-      controller.enqueue({ type: "text-end", id: REPLY_TEXT_ID });
-      controller.enqueue({ type: "finish", ...replyEnding(model) });
-      controller.close();
-    },
-  });
 }
 
 function stopped(finishReason: unknown): unknown {
