@@ -756,9 +756,9 @@ export class Firewall {
     return runHandlers(this.rules(context.hook, outcomes), context, proceed);
   }
 
-  /** @internal Identifies the custom outcomes of the client and these layers, for remembered verdicts. */
-  outcomesHash(...layers: readonly (Outcomes<any> | undefined)[]): Promise<string | undefined> {
-    return outcomesHash(mergeOutcomes(this.outcomes, ...layers));
+  /** @internal Identifies the custom outcomes a check with this hook is sent, for remembered verdicts. */
+  outcomesHash(hook: HookLabel, ...layers: readonly (Outcomes<any> | undefined)[]): Promise<string | undefined> {
+    return outcomesHash(this.rules(hook, ...layers));
   }
 
   /**

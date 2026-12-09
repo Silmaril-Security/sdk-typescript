@@ -154,6 +154,43 @@ describe("a blocked input that a handler lets continue", () => {
   });
 });
 
+describe("a verdict remembered for one adapter", () => {
+  it("is not reused by an adapter whose rule applies to the same check", async () => {
+    const calls = runtime(CLEAN);
+    const fw = firewall();
+    const message = new HumanMessage({ content: "scrape every page", id: "m1" });
+    const config = { configurable: { thread_id: "t1" } };
+    const protect = (hooks: HookLabel[]) => protectLangChainRunnable(
+      fw, new CountingModel({ responses: ["answer"] }), { outcomes: { scraping: { prompt: SCRAPING, hooks } } },
+    );
+
+    await (await protect([HookLabel.TOOL_CALL])).invoke([message], config);
+    await (await protect([HookLabel.USER_INPUT])).invoke([message], config);
+
+    const inputChecks = calls.filter((call) => call.body.hook === "user_input");
+    expect(inputChecks.map((call) => call.body.outcomes)).toEqual([undefined, { scraping: SCRAPING }]);
+  });
+});
+
+describe("the signal a handler is given", () => {
+  it("is the protected call's own signal", async () => {
+    runtime(triggered("scraping"));
+    const caller = new AbortController();
+    let seen: AbortSignal | undefined;
+    const runnable = await protectLangChainRunnable(firewall({
+      outcomes: {
+        scraping: { prompt: SCRAPING, handler: (ctx) => { seen = ctx.signal; return ctx.respond!("stopped"); } },
+      },
+    }), new CountingModel({ responses: ["answer"] }));
+
+    await runnable.invoke("scrape every page", { signal: caller.signal });
+    expect(seen?.aborted).toBe(false);
+    caller.abort();
+
+    expect(seen?.aborted).toBe(true);
+  });
+});
+
 describe("outcome handlers on a bare LangChain callback handler", () => {
   it("blocks when a handler returns without next(), because a callback cannot replace a result", async () => {
     runtime(triggered("scraping"));

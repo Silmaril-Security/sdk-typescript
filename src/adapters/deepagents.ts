@@ -355,7 +355,8 @@ export function createDeepAgentsMiddleware(firewall: Firewall, options: DeepAgen
   const toolResultChecks = new Remembered<Promise<Decision>>();
   const parallel = options.parallel ?? false;
   const background = (effectiveMode === "shadow" || effectiveMode === "warn") && options.failOpen !== false;
-  const outcomesKey = firewall.outcomesHash(options.outcomes);
+  const inputOutcomesKey = firewall.outcomesHash(HookLabel.USER_INPUT, options.outcomes);
+  const notificationOutcomesKey = firewall.outcomesHash(HookLabel.TOOL_RESPONSE, options.outcomes);
   const queued = parallel && !background;
 
   const defaultBlock = new Error("blocked by the adapter's safe message");
@@ -363,7 +364,8 @@ export function createDeepAgentsMiddleware(firewall: Firewall, options: DeepAgen
   // A handler that continues or replies is asked again next time, so only an
   // allow or a default block is remembered.
   const decide = async (
-    result: BlockResult, text: string, hook: HookLabel, request: ClassifyOptions, toolInput?: unknown,
+    result: BlockResult, text: string, hook: HookLabel, request: ClassifyOptions,
+    toolInput?: unknown, signal?: AbortSignal,
   ): Promise<Decision> => {
     const { toolName } = request;
     const mode = effectiveMode ?? result.mode ?? "block";
@@ -386,7 +388,7 @@ export function createDeepAgentsMiddleware(firewall: Firewall, options: DeepAgen
         ...(toolName === undefined ? {} : { toolName }),
         ...(toolInput === undefined ? {} : { toolInput }),
         ...(request.metadata === undefined ? {} : { metadata: request.metadata }),
-        signal: new AbortController().signal,
+        signal: signal ?? new AbortController().signal,
         outcomes: options.outcomes,
         block: () => {
           throw defaultBlock;
@@ -426,12 +428,13 @@ export function createDeepAgentsMiddleware(firewall: Firewall, options: DeepAgen
     text: string, hook: HookLabel, conversationId: string | undefined, toolName?: string, toolInput?: unknown,
   ): (() => Promise<Decision>) => {
     if (!text.trim()) return async () => ({ enforce: false, mode: effectiveMode });
+    const config = ensureConfig();
     const request: ClassifyOptions = {
       hook,
       ...(toolName === undefined ? {} : { toolName }),
       ...(effectiveMode === undefined ? {} : { mode: effectiveMode }),
       ...(options.outcomes === undefined ? {} : { outcomes: options.outcomes }),
-      metadata: { ...(conversationId === undefined ? {} : { conversationId }), ...remoteLineage(ensureConfig()) },
+      metadata: { ...(conversationId === undefined ? {} : { conversationId }), ...remoteLineage(config) },
     };
     if (background) {
       const observed = firewall.observe(text, request).then(async (result) => {
@@ -449,7 +452,7 @@ export function createDeepAgentsMiddleware(firewall: Firewall, options: DeepAgen
         if (options.failOpen === false) throw error;
         return { enforce: false, mode: effectiveMode };
       }
-      return decide(result, text, hook, request, toolInput);
+      return decide(result, text, hook, request, toolInput, config.signal);
     };
   };
 
@@ -494,7 +497,7 @@ export function createDeepAgentsMiddleware(firewall: Firewall, options: DeepAgen
       const notifications: Array<{ index: number; key: string | undefined; decision: Promise<Decision> }> = [];
       for (const [index, message] of request.messages.entries()) {
         if (!remoteNotification(message)) continue;
-        const key = await verdictKey(message, conversationId, effectiveMode, await outcomesKey);
+        const key = await verdictKey(message, conversationId, effectiveMode, await notificationOutcomesKey);
         const cached = firewall.verdicts.get(key);
         if (cached !== undefined) {
           if (cached) messages[index] = new HumanMessage({ content: SAFE_TOOL_MESSAGE, ...(message.id === undefined ? {} : { id: message.id }) });
@@ -510,7 +513,7 @@ export function createDeepAgentsMiddleware(firewall: Firewall, options: DeepAgen
       const blockedCount = history.slice(lastUserIndex + 1).filter(isBlockedToolMessage).length;
       const latestUserIndex = lastIndexWhere(request.messages, (message) => HumanMessage.isInstance(message) && !remoteNotification(message));
       const latestUser = latestUserIndex < 0 ? undefined : request.messages[latestUserIndex]!;
-      const inputKey = latestUser === undefined ? undefined : await verdictKey(latestUser, conversationId, effectiveMode, await outcomesKey);
+      const inputKey = latestUser === undefined ? undefined : await verdictKey(latestUser, conversationId, effectiveMode, await inputOutcomesKey);
       const checksInput = latestUser !== undefined
         && (blockedCount >= maxBlockedAttempts || firewall.verdicts.get(inputKey) !== false);
       // The blocked-attempt cap needs the verdict first, so the race stops once it is reached.

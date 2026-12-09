@@ -16,6 +16,8 @@ import type { MiddlewareOptions } from "../types.js";
 import {
   REPLY_TEXT_ID,
   createEnforcer,
+  encodedLength,
+  estimatedPartSize,
   replyEnding,
   replyStream,
   replyText,
@@ -220,10 +222,6 @@ function validatePositiveLimit(value: number | undefined, fallback: number, name
   return resolved;
 }
 
-function encodedLength(value: string): number {
-  return new TextEncoder().encode(value).byteLength;
-}
-
 async function inputFingerprint(value: string): Promise<string> {
   const digest = await globalThis.crypto.subtle.digest(
     "SHA-256",
@@ -238,16 +236,6 @@ async function inputFingerprint(value: string): Promise<string> {
 function finalInputBytes(segment: ToolStreamSegment): string {
   const input = segment.deltas.join("");
   return segment.inputEncoding === "text" ? JSON.stringify(input) : input;
-}
-
-function estimatedPartSize(part: VercelV4StreamPart, maximum: number): number {
-  try {
-    const serialized = JSON.stringify(part);
-    if (serialized === undefined) return 64;
-    return Math.min(encodedLength(serialized), maximum + 1);
-  } catch {
-    return maximum + 1;
-  }
 }
 
 /**

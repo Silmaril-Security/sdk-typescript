@@ -417,15 +417,17 @@ describe("custom outcomes through the framework adapters", () => {
 
   it("keys a remembered verdict by the custom outcomes it was reached under", async () => {
     const message = { id: "m-1", content: "hello" };
-    const none = await firewall().outcomesHash();
-    const client = await firewall({ outcomes: { scraping: SCRAPING } }).outcomesHash();
-    const reworded = await firewall({ outcomes: { scraping: "Any page harvesting." } }).outcomesHash();
-    const hooked = await firewall().outcomesHash({ scraping: { prompt: SCRAPING, hooks: [HookLabel.TOOL_CALL] } });
+    const input = HookLabel.USER_INPUT;
+    const none = await firewall().outcomesHash(input);
+    const client = await firewall({ outcomes: { scraping: SCRAPING } }).outcomesHash(input);
+    const reworded = await firewall({ outcomes: { scraping: "Any page harvesting." } }).outcomesHash(input);
+    const onToolCalls = { scraping: { prompt: SCRAPING, hooks: [HookLabel.TOOL_CALL] } };
 
     expect(none).toBeUndefined();
     expect(client).toMatch(/^[0-9a-f]{64}$/);
-    expect(hooked).toBe(client);
     expect(reworded).not.toBe(client);
+    expect(await firewall().outcomesHash(HookLabel.TOOL_CALL, onToolCalls)).toBe(client);
+    expect(await firewall().outcomesHash(input, onToolCalls)).toBeUndefined();
     expect(await verdictKey(message, "thread", "block", none)).toBe(await verdictKey(message, "thread", "block"));
     expect(await verdictKey(message, "thread", "block", client)).not.toBe(await verdictKey(message, "thread", "block"));
   });

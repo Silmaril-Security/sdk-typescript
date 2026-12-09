@@ -123,7 +123,7 @@ export async function createLangChainHandler(
 
 async function buildLangChainHandler(
   firewall: Firewall, options: LangChainAdapterOptions,
-  boundIdentity?: { threadId: string | undefined },
+  boundIdentity?: { threadId: string | undefined; signal?: AbortSignal | undefined },
   hold?: Deferred,
 ): Promise<BaseCallbackHandler> {
   rejectConversationOptions(options);
@@ -172,7 +172,9 @@ async function buildLangChainHandler(
 
   const parallel = options.parallel ?? false;
   const background = (requestedMode === "shadow" || requestedMode === "warn") && failOpen;
-  const outcomesKey = firewall.outcomesHash(options.outcomes);
+  const outcomesKey = firewall.outcomesHash(
+    FIREWALL_HOOK_TO_LABEL[FirewallHook.CHAT_MODEL_START], options.outcomes,
+  );
 
   const notify = (
     result: BlockResult,
@@ -220,7 +222,7 @@ async function buildLangChainHandler(
       hook: hookLabel,
       ...(toolName !== undefined ? { toolName } : {}),
       ...(request.metadata !== undefined ? { metadata: request.metadata } : {}),
-      signal: new AbortController().signal,
+      signal: boundIdentity?.signal ?? new AbortController().signal,
       outcomes: options.outcomes,
       block: () => {
         throw blocked();
@@ -645,6 +647,7 @@ export async function protectLangChainRunnable<RunInput, RunOutput, CallOptions 
     const effective = ensureConfig(config);
     const handler = await buildLangChainHandler(firewall, options, {
       threadId: validThreadId(effective.configurable?.thread_id),
+      signal: effective.signal,
     }, new Deferred());
     return { callbacks: [handler] };
   }];

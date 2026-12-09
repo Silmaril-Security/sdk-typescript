@@ -9,6 +9,7 @@ import { alongside } from "../pending.js";
 import type { MiddlewareOptions } from "../types.js";
 import {
   createEnforcer,
+  estimatedPartSize,
   replyEnding,
   replyStream,
   replyText,
@@ -68,6 +69,7 @@ interface StreamPart {
 }
 
 const MAX_HELD_OUTPUT_BYTES = 1_048_576;
+const MAX_HELD_OUTPUT_PARTS = 10_000;
 
 function stringifyToolValue(value: unknown): string {
   if (value === null || value === undefined) {
@@ -355,19 +357,20 @@ export function createMiddleware(
           transform(chunk, controller): void {
             const part = chunk as StreamPart;
             if (part && part.type === "text-delta") {
-              const delta = part.textDelta ?? part.delta ?? "";
-              buffered += delta;
+              buffered += part.textDelta ?? part.delta ?? "";
               if (holdsOutput) {
                 held ??= [];
-                heldBytes += delta.length;
               }
             }
             if (held === undefined) {
               controller.enqueue(chunk);
               return;
             }
-            if (heldBytes > MAX_HELD_OUTPUT_BYTES) {
-              throw new Error(`Firewall: model output held for its verdict exceeded ${MAX_HELD_OUTPUT_BYTES} characters`);
+            heldBytes += estimatedPartSize(chunk, MAX_HELD_OUTPUT_BYTES);
+            if (heldBytes > MAX_HELD_OUTPUT_BYTES || held.length >= MAX_HELD_OUTPUT_PARTS) {
+              throw new Error(
+                `Firewall: stream parts held for the output verdict exceeded ${MAX_HELD_OUTPUT_BYTES} bytes or ${MAX_HELD_OUTPUT_PARTS} parts`,
+              );
             }
             held.push(chunk);
           },

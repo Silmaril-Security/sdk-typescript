@@ -270,6 +270,29 @@ describe("streamed output held for a rule that applies to it", () => {
     expect(texts(seen)).toEqual(["withheld"]);
   });
 
+  it("bounds everything it holds, not only the text", async () => {
+    runtime(CLEAN);
+    const chunks: LanguageModelV3StreamPart[] = [
+      { type: "stream-start", warnings: [] },
+      { type: "text-start", id: "t1" },
+      { type: "text-delta", id: "t1", delta: "x" },
+      { type: "reasoning-start", id: "r1" },
+      { type: "reasoning-delta", id: "r1", delta: "y".repeat(1_100_000) },
+    ];
+    const { stream } = await createMiddleware(firewall({ outcomes: rule() })).wrapStream({
+      params: { prompt: [{ role: "user", content: [{ type: "text", text: "write it" }] }] },
+      doStream: async () => ({ stream: simulateReadableStream({ chunks }) }),
+    });
+    const reader = stream.getReader();
+    const read = async (): Promise<void> => {
+      for (;;) {
+        if ((await reader.read()).done) return;
+      }
+    };
+
+    await expect(read()).rejects.toThrow(/held for the output verdict exceeded 1048576 bytes/);
+  });
+
   it("passes text through as it arrives when no rule applies to model output", async () => {
     runtime(CLEAN, triggered("scraping"));
     const { stream } = await createMiddleware(

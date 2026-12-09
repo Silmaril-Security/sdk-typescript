@@ -120,6 +120,21 @@ export function createEnforcer(firewall: Firewall, options: MiddlewareOptions, p
   )();
 }
 
+export function encodedLength(value: string): number {
+  return new TextEncoder().encode(value).byteLength;
+}
+
+/** The bytes a held stream part is counted as. A part that cannot be serialized counts as over the limit. */
+export function estimatedPartSize(part: unknown, maximum: number): number {
+  try {
+    const serialized = JSON.stringify(part);
+    if (serialized === undefined) return 64;
+    return Math.min(encodedLength(serialized), maximum + 1);
+  } catch {
+    return maximum + 1;
+  }
+}
+
 /** The text of a handler's reply: a string as written, anything else as JSON. */
 export function replyText(content: unknown): string {
   if (typeof content === "string") {

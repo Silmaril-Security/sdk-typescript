@@ -412,7 +412,7 @@ an input handler aborts the model call that was started beside the check.
 
 The Vercel AI SDK 5 and 6 middleware holds streamed text until its verdict only
 when a rule applies to `llm_output`; otherwise text passes through as it
-arrives. Held text is limited to 1,048,576 characters.
+arrives. Held stream parts are limited to 1,048,576 bytes and 10,000 parts.
 
 ### Deployments that do not evaluate custom outcomes
 
