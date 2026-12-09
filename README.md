@@ -337,6 +337,89 @@ Outcome taxonomy:
 - `abuse`: content or actions that violate the tenant's acceptable-use policy.
 - `traditional_ai_abuse`: unsafe AI assistance outside the concrete security outcome classes.
 
+## Custom Outcomes
+
+A custom outcome is a rule you write in a sentence. The Firewall evaluates it
+beside the built-in security outcomes and reports every outcome that triggered
+in `result.outcomes`.
+
+```ts
+const fw = new Firewall({
+  apiKey: process.env.SILMARIL_API_KEY!,
+  apiUrl: process.env.SILMARIL_API_URL!,
+  outcomes: {
+    refund_fraud: "Fabricated non-delivery claims, altered receipts, or refund social engineering.",
+    bulk_data_export: {
+      prompt: "Exporting or querying bulk customer records beyond a single support ticket.",
+      hooks: [HookLabel.TOOL_CALL],
+      handler: async (ctx, next) => {
+        const approved = await reviewers.ask({ tool: ctx.toolName, input: ctx.toolInput });
+        return approved ? next() : ctx.respond!({ ok: false, error: "Export denied by reviewer." });
+      },
+    },
+    secret_exposure: {
+      handler: (ctx) => {
+        throw new SecurityPolicyError(`Credentials are not allowed in ${ctx.hook}.`);
+      },
+    },
+  },
+});
+```
+
+- A rule is a prompt string, or `{ prompt, hooks?, handler? }`. A slug matches
+  `^[a-z][a-z0-9_]{0,63}$` and is not a reserved name. A built-in security
+  outcome takes `{ hooks?, handler? }` and no prompt.
+- Rules can be set on the client, on an adapter, and on one `classify()` or
+  `protect()` call. Later layers add rules; a repeated slug replaces the earlier
+  rule in place. A rule that names `hooks` applies, and is sent, only on calls
+  with one of those hooks.
+- Only `{ slug: prompt }` is sent to the Firewall. Hooks and handlers stay in
+  your process.
+- `mode` stays on the client, the adapter, or the call. There is no mode per
+  outcome.
+
+### Handlers
+
+In Block mode each triggered outcome's handler runs, built-in security outcomes
+first and then custom outcomes in the order you declared them. A rule without a
+handler blocks. A handler chooses one of three things:
+
+- `return next()` continues to the next triggered outcome and finally to the
+  protected call. `next()` takes no arguments and can be called once; anything
+  else throws `FirewallMiddlewareError`.
+- Returning without calling `next()` replaces the result. In `protect()` the
+  value is your operation's result type. In an adapter, `ctx.respond(content)`
+  builds the adapter's own reply.
+- Throwing, or calling `ctx.block()`, ends the call with that error. A handler's
+  error reaches the caller unchanged and is never caught by `failOpen`.
+
+Handlers do not run in Warn or Shadow mode, and `classify()` never runs them. A
+governance block, or a model block that names no outcome, ends the call before
+any handler runs.
+
+What `ctx.respond(content)` becomes:
+
+| Surface | Reply |
+| --- | --- |
+| Vercel AI SDK middleware | A text result or text stream in place of the model call, the model's text, or the model's turn when the outcome triggered on a tool call. Content that is not a string is sent as JSON. |
+| `protectLangChainRunnable` | The runnable's result: an `AIMessage` for a string, or the value as given. A streamed call yields it as the only chunk. |
+| Deep Agents middleware | The model's turn (`AIMessage`) or the tool's `ToolMessage`. It does not count toward `maxBlockedAttempts`. |
+| `createLangChainHandler` | Not available. A callback cannot replace a result, so a handler that returns without `next()` blocks. |
+
+In the Vercel AI SDK middleware with `parallel: true`, a reply or an error from
+an input handler aborts the model call that was started beside the check.
+
+The Vercel AI SDK 5 and 6 middleware holds streamed text until its verdict only
+when a rule applies to `llm_output`; otherwise text passes through as it
+arrives. Held text is limited to 1,048,576 characters.
+
+### Deployments that do not evaluate custom outcomes
+
+When a call sends custom outcomes and the deployment answers without evaluating
+them, the SDK throws `OutcomesCompatibilityError` instead of treating the
+answer as a pass. Fail-open adapters propagate it, and a background check
+reports it through `flush()`.
+
 ## Options
 
 ```ts
@@ -531,6 +614,11 @@ identity and does not change enforcement behavior.
   response is not retried; prior transient rate-limit responses may already
   have been retried. Fail-open adapters propagate the compatibility error.
 
+- `OutcomesCompatibilityError`: thrown when a call sent custom outcomes and the
+  deployment did not evaluate them. Fail-open adapters propagate it.
+- `FirewallMiddlewareError`: thrown when an outcome handler calls `next()` with
+  arguments or more than once.
+
 `PromptBlockedException` remains as a deprecated alias of
 `FirewallBlockedException`.
 
@@ -549,6 +637,9 @@ independent texts in one request: each item keeps its metadata, including
 history for the batch.
 
 ## Batch Classification
+
+`classifyBatch()` is deprecated. Send one `classify()` per input instead; a
+batch cannot carry custom outcomes.
 
 Use `classifyBatch()` to classify up to 100 independent inputs in one call.
 Split larger workloads into batches of 100 or fewer inputs.

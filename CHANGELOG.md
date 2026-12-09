@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.1.0
+
+- Add custom outcomes (Classify contract 2.1.0). Rules are set with `outcomes`
+  on the client, an adapter, or a call, are sent as a flat `{ slug: prompt }`
+  map, and every triggered outcome is returned in `result.outcomes`.
+- Add outcome handlers. In Block mode `protect()` and the Vercel AI SDK,
+  LangChain.js and Deep Agents adapters run each triggered outcome's
+  `(ctx, next)` handler, which can continue, replace the result, or throw.
+  `ctx.respond(content)` builds an adapter's own reply.
+- Add `OutcomesCompatibilityError`, thrown when custom outcomes were sent and
+  the deployment did not evaluate them, and `FirewallMiddlewareError`.
+- The Vercel AI SDK middleware now aborts a model call started beside an input
+  check when that check blocks, replies, or fails. The AI SDK 5 and 6 middleware
+  holds streamed text for its verdict when a rule applies to `llm_output`.
+- A verdict remembered for a conversation is keyed by the custom outcomes it
+  was reached under.
+- Export `VercelV4CallOptions`, `VercelV4GenerateResult` and
+  `VercelV4StreamPart`.
+- Deprecate `classifyBatch()`. Send one `classify()` per input.
+
 ## 1.0.8
 
 - Clarify how batch calls adapt version 1 responses.
