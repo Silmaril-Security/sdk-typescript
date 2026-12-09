@@ -42,7 +42,7 @@ import type {
   Severity,
 } from "./types.js";
 
-export const SDK_VERSION = "1.0.6";
+export const SDK_VERSION = "1.0.7";
 export const DEFAULT_TIMEOUT_MS = 10_000;
 const VERSION_1_PATH = "/classify";
 const VERSION_2_PATH = "/v2/classify";
