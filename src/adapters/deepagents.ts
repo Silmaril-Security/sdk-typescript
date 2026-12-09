@@ -589,7 +589,18 @@ export function createDeepAgentsMiddleware(firewall: Firewall, options: DeepAgen
     wrapToolCall: async (request, handler) => {
       const conversationId = nativeThreadId(request.runtime, undefined, undefined, ensureConfig());
       const safe = (): ToolMessage => blockedToolMessage(request.toolCall.id ?? "", request.toolCall.name);
-      const denied = (verdict: Decision): ToolMessage => toolReply(verdict, request.toolCall.id ?? "", request.toolCall.name);
+      // A handler's reply is the tool's result, so the queued result check of
+      // the next model call must not screen it as one.
+      const denied = async (verdict: Decision): Promise<ToolMessage> => {
+        const message = toolReply(verdict, request.toolCall.id ?? "", request.toolCall.name);
+        if (verdict.reply !== undefined && queued) {
+          toolResultChecks.set(
+            await toolResultKey(conversationId, message.tool_call_id, textOf(message)),
+            Promise.resolve({ enforce: false, mode: verdict.mode }),
+          );
+        }
+        return message;
+      };
       const callDecision = await classify(
         JSON.stringify(request.toolCall.args ?? {}), HookLabel.TOOL_CALL, conversationId, request.toolCall.name, request.toolCall.args,
       );
@@ -615,7 +626,7 @@ export function createDeepAgentsMiddleware(firewall: Firewall, options: DeepAgen
         if (ASYNC_TASK_TOOLS.has(request.toolCall.name)
           && result instanceof Command && result.update && !Array.isArray(result.update)
           && "asyncTasks" in result.update) {
-          return new Command({ update: { messages: [denied(verdict)], asyncTasks: result.update.asyncTasks } });
+          return new Command({ update: { messages: [await denied(verdict)], asyncTasks: result.update.asyncTasks } });
         }
         return denied(verdict);
       }

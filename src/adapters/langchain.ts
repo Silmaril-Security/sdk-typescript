@@ -36,11 +36,21 @@ import {
 import { rejectConversationOptions, RunThreadIdentity, validThreadId } from "./thread-identity.js";
 import { verdictKey, type KeyedMessage } from "../verdicts.js";
 
-/** Carries a handler's replacement result from a callback to the protected runnable that returns it. */
-class OutcomeReply extends Error {
-  constructor(readonly content: unknown) {
-    super("An outcome handler replaced the result");
-    this.name = "OutcomeReply";
+/**
+ * Carries a handler's replacement result from a callback to the protected
+ * runnable that returns it. Wherever nothing can return it, it is the block
+ * the outcome would have been.
+ */
+class OutcomeReply extends FirewallBlockedException {
+  constructor(blocked: FirewallBlockedException, readonly content: unknown) {
+    super({
+      promptText: blocked.promptText,
+      ...(blocked.runId === undefined ? {} : { runId: blocked.runId }),
+      ...(blocked.hook === undefined ? {} : { hook: blocked.hook }),
+      ...(blocked.toolName === undefined ? {} : { toolName: blocked.toolName }),
+      ...(blocked.result === undefined ? {} : { result: blocked.result }),
+    });
+    Object.setPrototypeOf(this, OutcomeReply.prototype);
   }
 }
 
@@ -185,7 +195,8 @@ async function buildLangChainHandler(
   };
 
   // A callback can stop a run but cannot return a value. A protected runnable
-  // catches the reply and returns it; a bare handler can only block.
+  // catches the reply and returns it; a bare handler can only block. Resolves
+  // false when a handler let a blocked event continue, which is not a clean verdict.
   const report = async (
     result: BlockResult,
     text: string,
@@ -193,7 +204,7 @@ async function buildLangChainHandler(
     runId: string,
     request: ClassifyOptions,
     toolName?: string,
-  ): Promise<void> => {
+  ): Promise<boolean> => {
     notify(result, text, hookLabel, runId, toolName);
     const blocked = (): FirewallBlockedException => new FirewallBlockedException({
       promptText: text,
@@ -214,7 +225,7 @@ async function buildLangChainHandler(
       block: () => {
         throw blocked();
       },
-      ...(hold === undefined ? {} : { respond: (content: unknown) => new OutcomeReply(content) }),
+      ...(hold === undefined ? {} : { respond: (content: unknown) => new OutcomeReply(blocked(), content) }),
     }, async () => {
       continued = true;
       return undefined;
@@ -223,8 +234,9 @@ async function buildLangChainHandler(
       throw returned;
     }
     if (!continued) {
-      throw hold === undefined ? blocked() : new OutcomeReply(returned);
+      throw hold === undefined ? blocked() : new OutcomeReply(blocked(), returned);
     }
+    return result.action === "allow" || (requestedMode ?? result.mode ?? "block") !== "block";
   };
 
   const classifyEvent = async (
@@ -247,8 +259,7 @@ async function buildLangChainHandler(
       logger("classification failed, allowing prompt through", err);
       return false;
     }
-    await report(result, text, hookLabel, runId, request, toolName);
-    return true;
+    return report(result, text, hookLabel, runId, request, toolName);
   };
 
   const settle = (runId: string): Promise<void> => deferred.join(threads.root(runId));
@@ -680,10 +691,17 @@ export async function protectLangChainRunnable<RunInput, RunOutput, CallOptions 
           yield reply;
         })());
       }
+      // Chunks already delivered cannot be taken back, so a reply that arrives
+      // after them ends the stream as the block it stands for.
       const managed = async function* () {
+        let delivered = false;
         try {
-          yield* withheld(upstream, scoped.holds);
+          for await (const next of withheld(upstream, scoped.holds)) {
+            delivered = true;
+            yield next;
+          }
         } catch (error) {
+          if (delivered) throw error;
           yield replied(error, chunk);
         } finally {
           scoped.dispose();
@@ -694,6 +712,18 @@ export async function protectLangChainRunnable<RunInput, RunOutput, CallOptions 
     override async *_streamIterator(input: RunInput, options?: Partial<CallOptions>) {
       const stream = await this.stream(input, options);
       yield* stream;
+    }
+    override async *transform(generator: AsyncGenerator<RunInput>, options?: Partial<CallOptions>): AsyncGenerator<RunOutput> {
+      let delivered = false;
+      try {
+        for await (const next of super.transform(generator, options)) {
+          delivered = true;
+          yield next;
+        }
+      } catch (error) {
+        if (delivered) throw error;
+        yield replied(error, (content) => new AIMessageChunk(content));
+      }
     }
     override withConfig(config: Partial<CallOptions>) {
       return new ProtectedBinding({ bound: this.bound, config: mergeConfigs(this.config, config as RunnableConfig), configFactories });

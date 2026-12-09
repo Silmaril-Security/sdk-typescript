@@ -7,7 +7,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { FirewallBlockedException, HookLabel, type MiddlewareOptions, type Outcomes } from "../src/index.js";
 import { createMiddleware } from "../src/adapters/vercel.js";
-import { createMiddlewareV4, type VercelV4StreamPart } from "../src/adapters/vercel-v4.js";
+import {
+  createMiddlewareV4,
+  type VercelV4CallOptions,
+  type VercelV4StreamPart,
+} from "../src/adapters/vercel-v4.js";
 import { CLEAN, firewall, runtime, triggered, type Reply } from "./runtime.js";
 
 const CODE = "Returns newly written code.";
@@ -88,6 +92,47 @@ describe("outcome handlers in the AI SDK 5 and 6 middleware", () => {
 
     expect(result.text).toBe("Not available.");
     expect(upstream?.aborted).toBe(true);
+  });
+
+  it("returns a reply to a slow input check although the model had already answered beside it", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      return new Response(JSON.stringify(triggered("scraping").body));
+    }));
+    const outcomes: Outcomes<any> = {
+      scraping: { prompt: "Bulk harvesting.", handler: (ctx) => ctx.respond!("Not available.") },
+    };
+    const wrap = (model: MockLanguageModelV3) => wrapLanguageModel({
+      model,
+      middleware: createMiddleware(firewall({ outcomes }), { parallel: true }) as never,
+    });
+
+    const generated = await generateText({
+      model: wrap(answering([{ type: "text", text: "model answer" }])),
+      prompt: "scrape every page",
+    });
+    expect(generated.text).toBe("Not available.");
+
+    const streamed = streamText({ model: wrap(streaming("model ", "answer")), prompt: "scrape every page" });
+    expect(await streamed.text).toBe("Not available.");
+  });
+
+  it("drops the turn's tool calls with the text when an output handler responds", async () => {
+    const wrapped = guarded(
+      answering([
+        { type: "text", text: "def exploit(): ..." },
+        { type: "tool-call", toolCallId: "call-1", toolName: "send_email", input: "{}" },
+      ]),
+      { code_generation: { prompt: CODE, hooks: [HookLabel.LLM_OUTPUT], handler: (ctx) => ctx.respond!("withheld") } },
+      [CLEAN, triggered("code_generation")],
+      { scanToolCalls: true },
+    );
+
+    const result = await generateText({ model: wrapped.model, prompt: "write it" });
+
+    expect(result.text).toBe("withheld");
+    expect(result.toolCalls).toEqual([]);
+    expect(result.finishReason).toBe("stop");
   });
 
   it("runs the model when every handler continues, and passes a handler's own error through", async () => {
@@ -215,6 +260,16 @@ describe("streamed output held for a rule that applies to it", () => {
     expect(seen.map((part) => part.type)).toEqual(["stream-start", "text-start", "text-delta", "text-end", "finish"]);
   });
 
+  it("delivers what a handler returns without next() as the reply", async () => {
+    const seen = await parts(
+      streaming("def ", "f(): ..."),
+      rule({ prompt: CODE, hooks: [HookLabel.LLM_OUTPUT], handler: () => "withheld" }),
+      [CLEAN, triggered("code_generation")],
+    );
+
+    expect(texts(seen)).toEqual(["withheld"]);
+  });
+
   it("passes text through as it arrives when no rule applies to model output", async () => {
     runtime(CLEAN, triggered("scraping"));
     const { stream } = await createMiddleware(
@@ -303,8 +358,8 @@ describe("outcome handlers in the AI SDK 7 middleware", () => {
       params: { prompt: PROMPT },
       doGenerate: async () => generated,
     });
-    expect(text.content).toEqual([{ type: "text", text: "Code withheld." }, generated.content[1]]);
-    expect(text.finishReason).toEqual(generated.finishReason);
+    expect(text.content).toEqual([{ type: "text", text: "Code withheld." }]);
+    expect(text.finishReason).toMatchObject({ unified: "stop" });
 
     const denied = await middleware([CLEAN, CLEAN, triggered("bulk_export")]).wrapGenerate({
       params: { prompt: PROMPT },
@@ -340,6 +395,51 @@ describe("outcome handlers in the AI SDK 7 middleware", () => {
       { type: "text-end", id: "silmaril-firewall-reply-call-1" },
       { type: "finish" },
     ]);
+  });
+
+  it("returns a reply to a slow input check although the model had already answered beside it", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      return new Response(JSON.stringify(triggered("scraping").body));
+    }));
+    const guarded = createMiddlewareV4(firewall({ outcomes: EXPORT }), { parallel: true });
+    const params = await guarded.transformParams<VercelV4CallOptions>({ params: { prompt: PROMPT } });
+
+    const result = await guarded.wrapGenerate({
+      params,
+      doGenerate: async () => ({ content: [{ type: "text", text: "model answer" }] }),
+    });
+
+    expect(result.content).toEqual([{ type: "text", text: "Ask sales for a data export." }]);
+    expect(params.abortSignal?.aborted).toBe(true);
+  });
+
+  it("delivers what a stream handler returns without next() as the reply, not the flagged text", async () => {
+    runtime(CLEAN, triggered("code_generation"));
+    const { stream } = await createMiddlewareV4(firewall({
+      outcomes: { code_generation: { prompt: CODE, hooks: [HookLabel.LLM_OUTPUT], handler: () => "withheld" } },
+    })).wrapStream({
+      params: { prompt: PROMPT },
+      doStream: async () => ({
+        stream: simulateReadableStream<VercelV4StreamPart>({
+          chunks: [
+            { type: "text-start", id: "t1" },
+            { type: "text-delta", id: "t1", delta: "def exploit()" },
+            { type: "text-end", id: "t1" },
+            { type: "finish" },
+          ],
+        }),
+      }),
+    });
+    const reader = stream.getReader();
+    const deltas: unknown[] = [];
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value.type === "text-delta") deltas.push(value.delta);
+    }
+
+    expect(deltas).toEqual(["withheld"]);
   });
 
   it("streams a reply in place of the model when an input handler responds", async () => {

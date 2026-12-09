@@ -774,6 +774,7 @@ export class Firewall {
   ): Promise<TResult> {
     const { text, output, ...request } = options;
     const requestedMode = validateMode(options.mode) ?? this.mode;
+    this.rules(request.hook, request.outcomes);
     const callerSignal = request.signal;
     callerSignal?.throwIfAborted();
     const controller = new AbortController();

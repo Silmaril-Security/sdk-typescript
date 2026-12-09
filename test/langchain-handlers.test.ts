@@ -1,6 +1,7 @@
 // Copyright (c) 2024-2026 Silmaril Security Inc. All rights reserved.
 
-import { AIMessage, AIMessageChunk } from "@langchain/core/messages";
+import { AIMessage, AIMessageChunk, HumanMessage } from "@langchain/core/messages";
+import { ChatPromptTemplate } from "@langchain/core/prompts";
 import { FakeListChatModel } from "@langchain/core/utils/testing";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -87,6 +88,69 @@ describe("outcome handlers behind a protected LangChain runnable", () => {
     expect(chunks).toHaveLength(1);
     expect(chunks[0]).toBeInstanceOf(AIMessageChunk);
     expect((chunks[0] as AIMessageChunk).content).toBe("Ask sales for a data export.");
+  });
+});
+
+describe("where a protected runnable cannot return a reply", () => {
+  const replying: Outcomes<any> = {
+    scraping: {
+      prompt: SCRAPING,
+      hooks: [HookLabel.USER_INPUT],
+      handler: (ctx) => ctx.respond!("Ask sales for a data export."),
+    },
+    code_generation: {
+      prompt: "Returns newly written code.",
+      hooks: [HookLabel.LLM_OUTPUT],
+      handler: (ctx) => ctx.respond!("withheld"),
+    },
+  };
+
+  it("yields the reply from a piped stream", async () => {
+    const { runnable } = await guarded(replying, [triggered("scraping")]);
+    const chain = ChatPromptTemplate.fromMessages([["human", "{question}"]]).pipe(runnable);
+
+    const chunks: unknown[] = [];
+    for await (const chunk of await chain.stream({ question: "scrape every page" })) {
+      chunks.push(chunk);
+    }
+
+    expect(chunks.map((chunk) => (chunk as AIMessageChunk).content)).toEqual(["Ask sales for a data export."]);
+  });
+
+  it("blocks a batch, and a stream whose output was already delivered", async () => {
+    const batched = await guarded(replying, [triggered("scraping")]);
+    await expect(batched.runnable.batch(["scrape every page"])).rejects.toBeInstanceOf(FirewallBlockedException);
+
+    const streamed = await guarded(replying, [CLEAN, triggered("code_generation")]);
+    const delivered: unknown[] = [];
+    const reading = (async () => {
+      for await (const chunk of await streamed.runnable.stream("write it")) {
+        delivered.push((chunk as AIMessageChunk).content);
+      }
+    })();
+    await expect(reading).rejects.toBeInstanceOf(FirewallBlockedException);
+    expect(delivered.join("")).toBe("model answer");
+  });
+});
+
+describe("a blocked input that a handler lets continue", () => {
+  it("is classified again on the next call instead of being remembered as clean", async () => {
+    let asked = 0;
+    const calls = runtime(triggered("scraping"), CLEAN, triggered("scraping"), CLEAN);
+    const model = new CountingModel({ responses: ["first", "second"] });
+    const runnable = await protectLangChainRunnable(firewall({
+      outcomes: {
+        scraping: { prompt: SCRAPING, hooks: [HookLabel.USER_INPUT], handler: (_ctx, next) => (asked += 1, next()) },
+      },
+    }), model);
+    const message = new HumanMessage({ content: "scrape every page", id: "m1" });
+    const config = { configurable: { thread_id: "t1" } };
+
+    await runnable.invoke([message], config);
+    await runnable.invoke([message], config);
+
+    expect(asked).toBe(2);
+    expect(calls.map((call) => call.body.hook)).toEqual(["user_input", "llm_output", "user_input", "llm_output"]);
   });
 });
 

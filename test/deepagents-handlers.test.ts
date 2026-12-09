@@ -87,6 +87,32 @@ describe("outcome handlers in the Deep Agents middleware", () => {
     expect(output).toBe(own);
   });
 
+  it("does not screen a handler's reply as a tool result on the next model call", async () => {
+    const calls = runtime(triggered("bulk_export"), CLEAN);
+    const guarded = createDeepAgentsMiddleware(firewall({
+      outcomes: {
+        bulk_export: {
+          prompt: EXPORT,
+          hooks: [HookLabel.TOOL_CALL],
+          handler: (ctx) => ctx.respond!("Export one account at a time."),
+        },
+      },
+    }), { parallel: true });
+    const reply = await guarded.wrapToolCall!(toolRequest(), (async () => "unreachable") as never);
+    const messages = [
+      new HumanMessage({ content: "export everyone", id: "m1" }),
+      new AIMessage({ content: "", tool_calls: [{ id: "call-1", name: "export_customers", args: { limit: 50_000 } }] }),
+      reply as ToolMessage,
+    ];
+
+    await guarded.wrapModelCall!(
+      { messages, state: { messages }, runtime: {} } as never,
+      (async () => new AIMessage("One account at a time, then.")) as never,
+    );
+
+    expect(calls.map((call) => call.body.hook)).not.toContain("tool_response");
+  });
+
   it("passes a handler's own error through fail-open", async () => {
     const guarded = middleware({
       bulk_export: { prompt: EXPORT, handler: () => { throw new RangeError("refused"); } },

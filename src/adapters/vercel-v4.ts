@@ -286,15 +286,18 @@ export function createMiddlewareV4(
 
   const enforce = createEnforcer(firewall, options, { mode: requestedMode, background, parallel });
 
+  const passed: { readonly reply?: string } = {};
+
   /** Resolves with a handler's reply, or undefined when the text passes; rejects when it is blocked. */
-  const replyOrBlock = async (check: Check, signal?: AbortSignal): Promise<string | undefined> => (
-    await enforce<{ readonly reply?: string }>(
+  const replyOrBlock = async (check: Check, signal?: AbortSignal): Promise<string | undefined> => {
+    const returned = await enforce(
       [check],
-      async () => ({}),
+      async () => passed,
       (content) => ({ reply: replyText(content) }),
       signal,
-    )
-  ).reply;
+    );
+    return returned === passed ? undefined : returned.reply ?? replyText(returned);
+  };
 
   const promptChecks = (prompt: ReadonlyArray<V4PromptMessage>): Check[] => {
     // A tool turn can contain several adjacent tool messages. Scan every result
@@ -353,18 +356,19 @@ export function createMiddlewareV4(
     return checks;
   };
 
-  /** The model's result with a handler's reply in place of its text or, for a tool call, of its whole turn. */
-  const withReply = <TResult extends VercelV4GenerateResult>(result: TResult, text: string, check: Check): TResult => {
-    const dropsToolCalls = check.hook === HookLabel.TOOL_CALL;
-    const kept = result.content.filter(
-      (part) => part.type !== "text" && !(dropsToolCalls && part.type === "tool-call"),
-    );
-    return {
-      ...result,
-      content: [{ type: "text", text }, ...kept],
-      ...(dropsToolCalls ? { finishReason: replyEnding(undefined).finishReason } : {}),
-    };
-  };
+  /**
+   * The model's result with a handler's reply as its whole turn. Tool calls are
+   * dropped with the text, because a reply ends the checks that would have
+   * screened them.
+   */
+  const withReply = <TResult extends VercelV4GenerateResult>(result: TResult, text: string): TResult => ({
+    ...result,
+    content: [
+      { type: "text", text },
+      ...result.content.filter((part) => part.type !== "text" && part.type !== "tool-call"),
+    ],
+    finishReason: replyEnding(undefined).finishReason,
+  });
 
   const guarded = async <T>(
     params: VercelV4CallOptions,
@@ -392,13 +396,12 @@ export function createMiddlewareV4(
       params,
       doGenerate,
     }: WrapGenerateArgs<TResult>): Promise<TResult> {
-      let generated = false;
+      let generated: TResult | undefined;
       const result = await guarded(
         params,
         async () => {
-          const result = await doGenerate();
-          generated = true;
-          return result;
+          generated = await doGenerate();
+          return generated;
         },
         (content) => ({
           content: [{ type: "text", text: replyText(content) }],
@@ -406,11 +409,11 @@ export function createMiddlewareV4(
           warnings: [],
         }) as unknown as TResult,
       );
-      if (!generated) return result;
+      if (result !== generated) return result;
       return enforce(
         resultChecks(result),
         async () => result,
-        (content, check) => withReply(result, replyText(content), check),
+        (content) => withReply(result, replyText(content)),
         params.abortSignal,
       );
     },
@@ -419,13 +422,12 @@ export function createMiddlewareV4(
       params,
       doStream,
     }: WrapStreamArgs<TResult>): Promise<TResult> {
-      let streamed = false;
+      let streamed: TResult | undefined;
       const result = await guarded(
         params,
         async () => {
-          const started = await doStream();
-          streamed = true;
-          return started;
+          streamed = await doStream();
+          return streamed;
         },
         (content) => ({ stream: replyStream(undefined, replyText(content)) }) as unknown as TResult,
         (started) => {
@@ -433,7 +435,7 @@ export function createMiddlewareV4(
         },
       );
 
-      if (!streamed || (!scanOutput && !scanToolCalls)) return result;
+      if (result !== streamed || (!scanOutput && !scanToolCalls)) return result;
 
       const textStreams = new Map<string, StreamSegment>();
       const toolStreams = new Map<string, ToolStreamSegment>();

@@ -94,19 +94,21 @@ export async function runHandlers<TResult>(
     if (outcome === undefined) {
       return proceed();
     }
-    let continued = false;
+    let continued: Promise<TResult> | undefined;
     const next = (...overrides: readonly unknown[]): Promise<TResult> => {
       if (overrides.length > 0) {
         throw new FirewallMiddlewareError("next() takes no overrides in this SDK version");
       }
-      if (continued) {
+      if (continued !== undefined) {
         throw new FirewallMiddlewareError(`the ${outcome} handler called next() more than once`);
       }
-      continued = true;
-      return run(index + 1);
+      continued = run(index + 1);
+      return continued;
     };
     const handler: OutcomeHandler<TResult> = rules.get(outcome)?.handler ?? ((ctx) => ctx.block());
-    return handler({ ...event, outcome }, next);
+    const returned = await handler({ ...event, outcome }, next);
+    // A handler that awaits next() and returns nothing still continues.
+    return returned === undefined && continued !== undefined ? continued : returned;
   };
   return run(0);
 }

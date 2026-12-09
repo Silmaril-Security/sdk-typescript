@@ -79,7 +79,9 @@ export function createEnforcer(firewall: Firewall, options: MiddlewareOptions, p
     );
     const result = await (plan.parallel ? firewall.pending.submit(classify, undefined, signal) : classify());
     notify(result, check);
-    return firewall.enforce<T>({
+    let continued = false;
+    let responded = false;
+    const returned = await firewall.enforce<T>({
       result,
       text: check.text,
       hook: check.hook,
@@ -97,8 +99,19 @@ export function createEnforcer(firewall: Firewall, options: MiddlewareOptions, p
         options.onBlocked?.(error);
         throw error;
       },
-      respond: (content: unknown) => respond(content, check),
-    }, proceed);
+      respond: (content: unknown) => {
+        responded = true;
+        return respond(content, check);
+      },
+    }, () => {
+      continued = true;
+      return proceed();
+    });
+    // A handler may return the adapter's own result type. Anything else it
+    // returns in place of the call is a reply.
+    return continued || responded || (typeof returned === "object" && returned !== null)
+      ? returned
+      : respond(returned, check);
   };
 
   return (checks, proceed, respond, signal) => checks.reduceRight<() => ReturnType<typeof proceed>>(

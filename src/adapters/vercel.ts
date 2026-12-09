@@ -158,21 +158,21 @@ function stopped(finishReason: unknown): unknown {
   return isRecord(finishReason) ? { ...finishReason, unified: "stop" } : "stop";
 }
 
-/** The model's result with a handler's reply in place of its text or, for a tool call, of its whole turn. */
+/**
+ * The model's result with a handler's reply as its whole turn. Tool calls are
+ * dropped with the text, because a reply ends the checks that would have
+ * screened them.
+ */
 function withReply<TResult extends VercelGenerateResult & Record<string, unknown>>(
   result: TResult,
   text: string,
-  check: Check,
 ): TResult {
-  const dropsToolCalls = check.hook === HookLabel.TOOL_CALL;
-  const kept = (result.content ?? []).filter(
-    (part) => part?.type !== "text" && !(dropsToolCalls && part?.type === "tool-call"),
-  );
+  const kept = (result.content ?? []).filter((part) => part?.type !== "text" && part?.type !== "tool-call");
   return {
     ...result,
     ...(Array.isArray(result.content) ? { content: [{ type: "text", text }, ...kept] } : { text }),
-    ...(dropsToolCalls && Array.isArray(result.toolCalls) ? { toolCalls: [] } : {}),
-    ...(dropsToolCalls ? { finishReason: stopped(result.finishReason) } : {}),
+    ...(Array.isArray(result.toolCalls) ? { toolCalls: [] } : {}),
+    finishReason: stopped(result.finishReason),
   };
 }
 
@@ -301,13 +301,12 @@ export function createMiddleware(
       doGenerate,
       model,
     }: WrapGenerateArgs<TResult>): Promise<TResult> {
-      let generated = false;
+      let generated: TResult | undefined;
       const result = await guarded(
         params,
         async () => {
-          const result = await doGenerate();
-          generated = true;
-          return result;
+          generated = await doGenerate();
+          return generated;
         },
         (content) => ({
           content: [{ type: "text", text: replyText(content) }],
@@ -315,13 +314,13 @@ export function createMiddleware(
           warnings: [],
         }) as unknown as TResult,
       );
-      if (!generated) {
+      if (result !== generated) {
         return result;
       }
       return enforce(
         resultChecks(result, scanOutput, options.scanToolCalls ?? false),
         async () => result,
-        (content, check) => withReply(result, replyText(content), check),
+        (content) => withReply(result, replyText(content)),
         params.abortSignal as AbortSignal | undefined,
       );
     },
@@ -331,20 +330,19 @@ export function createMiddleware(
       doStream,
       model,
     }: WrapStreamArgs<TResult>): Promise<TResult> {
-      let streamed = false;
+      let streamed: TResult | undefined;
       const started = await guarded(
         params,
         async () => {
-          const started = await doStream();
-          streamed = true;
-          return started;
+          streamed = await doStream();
+          return streamed;
         },
         (content) => ({ stream: replyStream(model, replyText(content)) }) as unknown as TResult,
         (started) => {
           void started.stream.cancel().catch(() => undefined);
         },
       );
-      if (!scanOutput || !streamed) {
+      if (!scanOutput || started !== streamed) {
         return started;
       }
       const { stream, ...rest } = started;
@@ -380,13 +378,14 @@ export function createMiddleware(
               return;
             }
             try {
-              const parts = await enforce(
+              const parts = await enforce<unknown>(
                 [{ text: buffered, hook: HookLabel.LLM_OUTPUT }],
                 async () => release,
                 (content) => withReplyText(release, replyText(content)),
                 params.abortSignal as AbortSignal | undefined,
               );
-              parts.forEach((chunk) => controller.enqueue(chunk));
+              (Array.isArray(parts) ? parts : withReplyText(release, replyText(parts)))
+                .forEach((chunk) => controller.enqueue(chunk));
             } catch (err) {
               if (err instanceof FirewallBlockedException) {
                 controller.enqueue({ type: "error", error: err });

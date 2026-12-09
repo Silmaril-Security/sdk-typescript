@@ -389,7 +389,8 @@ handler blocks. A handler chooses one of three things:
   else throws `FirewallMiddlewareError`.
 - Returning without calling `next()` replaces the result. In `protect()` the
   value is your operation's result type. In an adapter, `ctx.respond(content)`
-  builds the adapter's own reply.
+  builds the adapter's own reply, and a string returned directly is treated the
+  same way.
 - Throwing, or calling `ctx.block()`, ends the call with that error. A handler's
   error reaches the caller unchanged and is never caught by `failOpen`.
 
@@ -401,8 +402,8 @@ What `ctx.respond(content)` becomes:
 
 | Surface | Reply |
 | --- | --- |
-| Vercel AI SDK middleware | A text result or text stream in place of the model call, the model's text, or the model's turn when the outcome triggered on a tool call. Content that is not a string is sent as JSON. |
-| `protectLangChainRunnable` | The runnable's result: an `AIMessage` for a string, or the value as given. A streamed call yields it as the only chunk. |
+| Vercel AI SDK middleware | A text result or text stream in place of the model call or of the model's turn. A reply to generated output drops that turn's tool calls with its text; in a stream it replaces the held text or the held tool call it answers. Content that is not a string is sent as JSON. |
+| `protectLangChainRunnable` | The result of `invoke()`: an `AIMessage` for a string, or the value as given. `stream()` and a piped stream yield it as the only chunk when nothing has been delivered yet. Where a reply cannot be returned, such as `batch()` or output that already streamed, the call ends with `FirewallBlockedException`. |
 | Deep Agents middleware | The model's turn (`AIMessage`) or the tool's `ToolMessage`. It does not count toward `maxBlockedAttempts`. |
 | `createLangChainHandler` | Not available. A callback cannot replace a result, so a handler that returns without `next()` blocks. |
 

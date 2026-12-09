@@ -258,6 +258,37 @@ describe("outcome handlers in protect()", () => {
     expect((error as Error).message).toContain(message);
   });
 
+  it("continues when a handler awaits next() and returns nothing", async () => {
+    runtime(triggered("scraping"));
+    const audited: string[] = [];
+    const fw = firewall({
+      outcomes: {
+        scraping: {
+          prompt: SCRAPING,
+          handler: async (ctx, next) => {
+            audited.push(ctx.outcome);
+            await next();
+          },
+        },
+      },
+    });
+
+    await expect(fw.protect(async () => "done", { text: "event" })).resolves.toBe("done");
+    expect(audited).toEqual(["scraping"]);
+  });
+
+  it("refuses an unusable call rule before the operation starts, in every mode", async () => {
+    const calls = runtime(CLEAN);
+    for (const mode of ["block", "warn", "shadow"] as const) {
+      const operation = vi.fn(async () => "done");
+      await expect(
+        firewall({ mode }).protect(operation, { text: "event", outcomes: { "Bad Slug": "x" } }),
+      ).rejects.toThrow(/not a usable custom outcome slug/);
+      expect(operation).not.toHaveBeenCalled();
+    }
+    expect(calls).toHaveLength(0);
+  });
+
   it("ends on a governance block before any handler runs", async () => {
     runtime(verdict(blocked({
       outcome: "scraping",
