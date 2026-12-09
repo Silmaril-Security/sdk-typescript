@@ -211,6 +211,15 @@ function blockResultFromDecision(
   });
 }
 
+/**
+ * Whether the deployment refused a request's custom outcomes as invalid.
+ * Fail-open adapters let an API error through, and a rule the deployment
+ * refuses would otherwise switch every check off without anyone noticing.
+ */
+function refusesOutcomes(error: unknown): error is SilmarilApiError {
+  return error instanceof SilmarilApiError && error.status === 422 && error.body.toLowerCase().includes("outcome");
+}
+
 export function blockResultsFromResponse(
   body: unknown,
   inputCount: number,
@@ -1017,6 +1026,12 @@ export class Firewall {
       try {
         return decode(await this.postWithRetry(this.endpoints.version2, body, callerSignal));
       } catch (error) {
+        if (outcomesSent && refusesOutcomes(error)) {
+          throw new OutcomesCompatibilityError(
+            `the deployment refused the request: ${error.body.slice(0, 300)}`,
+            { cause: error },
+          );
+        }
         if (!(error instanceof SilmarilApiError) || !VERSION_1_FALLBACK_STATUSES.has(error.status)) {
           throw error;
         }

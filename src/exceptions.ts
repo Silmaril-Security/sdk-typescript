@@ -107,8 +107,8 @@ const OUTCOMES_COMPATIBILITY_ERROR_BRAND = Symbol.for(
 
 /** Custom outcomes were sent to a deployment that did not evaluate them. */
 export class OutcomesCompatibilityError extends Error {
-  constructor(detail: string) {
-    super(`Silmaril outcomes compatibility error: ${detail}; the custom outcomes were not evaluated`);
+  constructor(detail: string, options?: { cause?: unknown }) {
+    super(`Silmaril outcomes compatibility error: ${detail}; the custom outcomes were not evaluated`, options);
     this.name = "OutcomesCompatibilityError";
     Object.defineProperty(this, OUTCOMES_COMPATIBILITY_ERROR_BRAND, {
       value: true,

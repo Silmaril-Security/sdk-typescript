@@ -417,8 +417,8 @@ arrives. Held stream parts are limited to 8 MiB in total.
 ### Deployments that do not evaluate custom outcomes
 
 When a call sends custom outcomes and the deployment answers without evaluating
-them, the SDK throws `OutcomesCompatibilityError` instead of treating the
-answer as a pass. Fail-open adapters propagate it, and a background check
+them, or refuses them as invalid, the SDK throws `OutcomesCompatibilityError`
+instead of treating the answer as a pass. Fail-open adapters propagate it, and a background check
 reports it through `flush()`.
 
 ## Options

@@ -8,6 +8,7 @@ import {
   FirewallMiddlewareError,
   HookLabel,
   OutcomesCompatibilityError,
+  SilmarilApiError,
   isOutcomesCompatibilityError,
   type OutcomeContext,
 } from "../src/index.js";
@@ -129,6 +130,26 @@ describe("a deployment that did not evaluate custom outcomes", () => {
     await expect(fw.classify("event")).rejects.toBeInstanceOf(OutcomesCompatibilityError);
 
     expect(calls.map((call) => new URL(call.url).pathname)).toEqual(["/v2/classify", "/classify"]);
+  });
+
+  it("is an error when the deployment refuses the outcomes, and a fail-open adapter does not hide it", async () => {
+    const refused = { status: 422, body: { detail: "outcome prompt contains a line break" } };
+    runtime(refused);
+    const fw = firewall({ outcomes: { scraping: "line one\nline two" } });
+    const error = await fw.classify("event").catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(OutcomesCompatibilityError);
+    expect((error as Error).message).toContain("line break");
+    expect((error as Error).cause).toBeInstanceOf(SilmarilApiError);
+
+    runtime(refused);
+    const handler = await createLangChainHandler(fw, { failOpen: true }) as unknown as {
+      handleChatModelStart: (llm: unknown, messages: unknown, runId: string) => Promise<unknown>;
+    };
+    await expect(handler.handleChatModelStart({}, [[new HumanMessage("attack prompt")]], "run-1"))
+      .rejects.toBeInstanceOf(OutcomesCompatibilityError);
+
+    runtime({ status: 422, body: { detail: "text is required" } });
+    await expect(fw.classify("event")).rejects.toBeInstanceOf(SilmarilApiError);
   });
 
   it("is not an error when no custom outcome was sent", async () => {
