@@ -36,6 +36,14 @@ import {
 import { rejectConversationOptions, RunThreadIdentity, validThreadId } from "./thread-identity.js";
 import { verdictKey, type KeyedMessage } from "../verdicts.js";
 
+/** Carries a handler's replacement result from a callback to the protected runnable that returns it. */
+class OutcomeReply extends Error {
+  constructor(readonly content: unknown) {
+    super("An outcome handler replaced the result");
+    this.name = "OutcomeReply";
+  }
+}
+
 const handlerCleanups = new WeakMap<object, () => void>();
 const handlerHolds = new WeakMap<object, Deferred>();
 const HOLD = "invocation";
@@ -156,14 +164,13 @@ async function buildLangChainHandler(
   const background = (requestedMode === "shadow" || requestedMode === "warn") && failOpen;
   const outcomesKey = firewall.outcomesHash(options.outcomes);
 
-  const report = (
+  const notify = (
     result: BlockResult,
     text: string,
     hookLabel: HookLabel,
     runId: string,
     toolName?: string,
   ): void => {
-    const blocked = result.action !== "allow";
     const effectiveMode = requestedMode ?? result.mode ?? "block";
     fireOnClassify({
       hook: hookLabel,
@@ -171,20 +178,53 @@ async function buildLangChainHandler(
       runId,
       text,
       result,
-      blocked,
+      blocked: result.action !== "allow",
       mode: effectiveMode,
       shadowMode: effectiveMode === "shadow",
     });
-    if (!blocked || effectiveMode !== "block") {
-      return;
-    }
-    throw new FirewallBlockedException({
+  };
+
+  // A callback can stop a run but cannot return a value. A protected runnable
+  // catches the reply and returns it; a bare handler can only block.
+  const report = async (
+    result: BlockResult,
+    text: string,
+    hookLabel: HookLabel,
+    runId: string,
+    request: ClassifyOptions,
+    toolName?: string,
+  ): Promise<void> => {
+    notify(result, text, hookLabel, runId, toolName);
+    const blocked = (): FirewallBlockedException => new FirewallBlockedException({
       promptText: text,
       runId,
       hook: hookLabel,
       ...(toolName !== undefined ? { toolName } : {}),
       result,
     });
+    let continued = false;
+    const returned = await firewall.enforce<unknown>({
+      result,
+      text,
+      hook: hookLabel,
+      ...(toolName !== undefined ? { toolName } : {}),
+      ...(request.metadata !== undefined ? { metadata: request.metadata } : {}),
+      signal: new AbortController().signal,
+      outcomes: options.outcomes,
+      block: () => {
+        throw blocked();
+      },
+      ...(hold === undefined ? {} : { respond: (content: unknown) => new OutcomeReply(content) }),
+    }, async () => {
+      continued = true;
+      return undefined;
+    });
+    if (returned instanceof OutcomeReply) {
+      throw returned;
+    }
+    if (!continued) {
+      throw hold === undefined ? blocked() : new OutcomeReply(returned);
+    }
   };
 
   const classifyEvent = async (
@@ -207,7 +247,7 @@ async function buildLangChainHandler(
       logger("classification failed, allowing prompt through", err);
       return false;
     }
-    report(result, text, hookLabel, runId, toolName);
+    await report(result, text, hookLabel, runId, request, toolName);
     return true;
   };
 
@@ -255,7 +295,7 @@ async function buildLangChainHandler(
       if (background) {
         void firewall.observe(text, request).then((result) => {
           if (result !== undefined) {
-            report(result, text, hook, runId, toolName);
+            notify(result, text, hook, runId, toolName);
             onAllowed?.();
           }
         });
@@ -585,6 +625,11 @@ export async function protectLangChainRunnable<RunInput, RunOutput, CallOptions 
   rejectConversationOptions(options);
   const { RunnableBinding, RunnableRetry, ensureConfig, mergeConfigs } = await import("@langchain/core/runnables");
   const { IterableReadableStream } = await import("@langchain/core/utils/stream");
+  const { AIMessage, AIMessageChunk } = await import("@langchain/core/messages");
+  const replied = (error: unknown, text: (content: string) => unknown): RunOutput => {
+    if (!(error instanceof OutcomeReply)) throw error;
+    return (typeof error.content === "string" ? text(error.content) : error.content) as RunOutput;
+  };
   const configFactories = [async (config: RunnableConfig): Promise<RunnableConfig> => {
     const effective = ensureConfig(config);
     const handler = await buildLangChainHandler(firewall, options, {
@@ -614,14 +659,35 @@ export async function protectLangChainRunnable<RunInput, RunOutput, CallOptions 
     }
     override async invoke(input: RunInput, options?: Partial<CallOptions>): Promise<RunOutput> {
       const scoped = await this.scopedConfig(options, this.kwargs);
-      try { return await this.bound.invoke(input, scoped.config); } finally { scoped.dispose(); }
+      try {
+        return await this.bound.invoke(input, scoped.config);
+      } catch (error) {
+        return replied(error, (content) => new AIMessage(content));
+      } finally {
+        scoped.dispose();
+      }
     }
     override async stream(input: RunInput, options?: Partial<CallOptions>) {
       const scoped = await this.scopedConfig(ensureConfig(options as RunnableConfig | undefined), this.kwargs);
-      let upstream;
-      try { upstream = await this.bound.stream(input, scoped.config); } catch (error) { scoped.dispose(); throw error; }
+      const chunk = (content: string): unknown => new AIMessageChunk(content);
+      let upstream: AsyncIterable<RunOutput>;
+      try {
+        upstream = await this.bound.stream(input, scoped.config);
+      } catch (error) {
+        scoped.dispose();
+        const reply = replied(error, chunk);
+        return IterableReadableStream.fromAsyncGenerator((async function* () {
+          yield reply;
+        })());
+      }
       const managed = async function* () {
-        try { yield* withheld(upstream, scoped.holds); } finally { scoped.dispose(); }
+        try {
+          yield* withheld(upstream, scoped.holds);
+        } catch (error) {
+          yield replied(error, chunk);
+        } finally {
+          scoped.dispose();
+        }
       };
       return IterableReadableStream.fromAsyncGenerator(managed());
     }
