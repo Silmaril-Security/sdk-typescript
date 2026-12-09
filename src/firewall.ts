@@ -217,7 +217,15 @@ function blockResultFromDecision(
  * refuses would otherwise switch every check off without anyone noticing.
  */
 function refusesOutcomes(error: unknown): error is SilmarilApiError {
-  return error instanceof SilmarilApiError && error.status === 422 && error.body.toLowerCase().includes("outcome");
+  if (!(error instanceof SilmarilApiError) || error.status !== 422) {
+    return false;
+  }
+  try {
+    const refusal: unknown = JSON.parse(error.body);
+    return isRecord(refusal) && typeof refusal.detail === "string" && refusal.detail.toLowerCase().includes("outcome");
+  } catch {
+    return false;
+  }
 }
 
 export function blockResultsFromResponse(

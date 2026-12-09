@@ -148,8 +148,15 @@ describe("a deployment that did not evaluate custom outcomes", () => {
     await expect(handler.handleChatModelStart({}, [[new HumanMessage("attack prompt")]], "run-1"))
       .rejects.toBeInstanceOf(OutcomesCompatibilityError);
 
-    runtime({ status: 422, body: { detail: "text is required" } });
-    await expect(fw.classify("event")).rejects.toBeInstanceOf(SilmarilApiError);
+    for (const body of [
+      { detail: "text is required" },
+      { detail: [{ loc: ["body", "text"], msg: "required", input: { outcomes: { scraping: "x" } } }] },
+    ]) {
+      runtime({ status: 422, body });
+      const unrelated = await fw.classify("event").catch((caught: unknown) => caught);
+      expect(unrelated).toBeInstanceOf(SilmarilApiError);
+      expect(unrelated).not.toBeInstanceOf(OutcomesCompatibilityError);
+    }
   });
 
   it("is not an error when no custom outcome was sent", async () => {
