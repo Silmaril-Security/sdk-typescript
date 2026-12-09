@@ -745,6 +745,22 @@ describe("Firewall.classifyBatch", () => {
     });
   });
 
+  it("serializes null as the default hook between explicit labels", async () => {
+    const { calls } = mockFetch([
+      { status: 200, body: decisions(allowed(), allowed(), allowed()) },
+    ]);
+    const fw = new Firewall({ apiKey: "sk-test", apiUrl: TEST_API_URL });
+
+    await fw.classifyBatch(["a", "b", "c"], {
+      hooks: [HookLabel.USER_INPUT, null, HookLabel.TOOL_RESPONSE],
+    });
+
+    expect(calls[0]!.body).toMatchObject({
+      texts: ["a", "b", "c"],
+      hooks: ["user_input", null, "tool_response"],
+    });
+  });
+
   it("serializes aligned governance context for batch requests", async () => {
     const { calls } = mockFetch([
       {

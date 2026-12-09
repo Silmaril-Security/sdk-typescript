@@ -113,7 +113,8 @@ export interface ClassifyBatchOptions {
   mode?: FirewallMode;
   /** Explicit per-call review selection for the entire batch. */
   review?: ReviewLevel;
-  hooks?: readonly HookLabel[];
+  /** One slot per text. Use null for the API's default hook, or omit the array to default all items. */
+  hooks?: readonly (HookLabel | null)[];
   toolNames?: readonly (string | undefined)[];
   governance?: readonly (GovernanceContext | undefined)[];
   metadata?: readonly (ClassificationMetadata | undefined)[];

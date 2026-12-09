@@ -42,7 +42,7 @@ import type {
   Severity,
 } from "./types.js";
 
-export const SDK_VERSION = "1.0.6";
+export const SDK_VERSION = "1.0.7";
 export const DEFAULT_TIMEOUT_MS = 10_000;
 const VERSION_1_PATH = "/classify";
 const VERSION_2_PATH = "/v2/classify";
@@ -71,7 +71,7 @@ interface BatchClassifyPayload {
   texts: readonly string[];
   mode?: FirewallMode;
   review?: ReviewLevel;
-  hooks?: readonly string[];
+  hooks?: readonly (string | null)[];
   tool_names?: readonly (string | null)[];
   metadata?: readonly (ClassificationMetadata | null)[];
   resources?: readonly (Record<string, string> | null)[];
@@ -870,7 +870,7 @@ export class Firewall {
       payload.review = requestedReview;
     }
     if (options.hooks && options.hooks.length > 0) {
-      payload.hooks = options.hooks.map((h) => String(h));
+      payload.hooks = options.hooks.map((hook) => (hook === null ? null : String(hook)));
     }
     if (options.toolNames && options.toolNames.length > 0) {
       payload.tool_names = options.toolNames.map((t) => (t === undefined ? null : t));
