@@ -44,10 +44,11 @@ export async function verdictKey(
   message: KeyedMessage,
   threadId: string | undefined,
   mode: FirewallMode | undefined,
-  outcomesHash?: string,
+  outcomes?: Promise<string | undefined>,
 ): Promise<string | undefined> {
   if (!threadId || !message.id) return undefined;
   try {
+    const outcomesHash = await outcomes;
     return JSON.stringify([
       threadId,
       message.id,

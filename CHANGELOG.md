@@ -8,9 +8,15 @@
 - Add outcome handlers. In Block mode `protect()` and the Vercel AI SDK,
   LangChain.js and Deep Agents adapters run each triggered outcome's
   `(ctx, next)` handler, which can continue, replace the result, or throw.
-  `ctx.respond(content)` builds an adapter's own reply.
+  Handlers run built-in outcomes first, then custom outcomes as declared.
+  `ctx.respond(content)` builds an adapter's own reply, and an adapter sends
+  any other returned value through it. A handler that returns nothing without
+  calling `next()` leaves the block standing.
 - Add `OutcomesCompatibilityError`, thrown when custom outcomes were sent and
   the deployment did not evaluate them, and `FirewallMiddlewareError`.
+- `flush()` can now reject: it rejects with the `OutcomesCompatibilityError` of
+  a background check that sent custom outcomes to a deployment that did not
+  evaluate them.
 - The Vercel AI SDK middleware now aborts a model call started beside an input
   check when that check blocks, replies, or fails. The AI SDK 5 and 6 middleware
   holds streamed text for its verdict when a rule applies to `llm_output`.
@@ -18,7 +24,9 @@
   was reached under.
 - Export `VercelV4CallOptions`, `VercelV4GenerateResult` and
   `VercelV4StreamPart`.
-- Deprecate `classifyBatch()`. Send one `classify()` per input.
+- Deprecate `classifyBatch()`. Send one `classify()` per input. On a client
+  with custom outcomes it throws `OutcomesCompatibilityError`, because a batch
+  cannot carry them.
 
 ## 1.0.8
 

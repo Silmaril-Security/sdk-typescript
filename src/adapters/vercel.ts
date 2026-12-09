@@ -6,13 +6,16 @@ import { FirewallBlockedException } from "../exceptions.js";
 import { HookLabel } from "../hooks.js";
 import { validateMode } from "../modes.js";
 import { alongside } from "../pending.js";
+import { withOutcomeSnapshot } from "../rules.js";
 import type { MiddlewareOptions } from "../types.js";
 import {
   createEnforcer,
   encodedLength,
+  repliedTurn,
   replyEnding,
   replyStream,
   replyText,
+  withReply,
   type Check,
   type WrappedModel,
 } from "./enforce.js";
@@ -68,25 +71,31 @@ interface StreamPart {
   delta?: string;
 }
 
-const MAX_HELD_OUTPUT_BYTES = 8 * 1_048_576;
+const MAX_HELD_OUTPUT_BYTES = 32 * 1_048_576;
 const HELD_PART_OVERHEAD_BYTES = 64;
-const UNSERIALIZABLE_PART_BYTES = 1024;
+const CIRCULAR_PART_BYTES = 1024;
 
-/** The bytes a held stream part is counted as: its JSON, binary data by length, and a fixed overhead. */
+/**
+ * The bytes a held stream part is counted as: its JSON, binary data by length,
+ * and a fixed overhead. A part with a circular reference, which JSON cannot
+ * hold, is counted at a fixed size so it still reaches the caller.
+ */
 function heldPartSize(part: unknown): number {
   let binary = 0;
+  let serialized: string | undefined;
   try {
-    const serialized = JSON.stringify(part, (_key, value: unknown) => {
+    serialized = JSON.stringify(part, (_key, value: unknown) => {
       if (ArrayBuffer.isView(value)) {
         binary += value.byteLength;
         return undefined;
       }
       return typeof value === "bigint" ? value.toString() : value;
     });
-    return HELD_PART_OVERHEAD_BYTES + binary + (serialized === undefined ? 0 : encodedLength(serialized));
-  } catch {
-    return UNSERIALIZABLE_PART_BYTES;
+  } catch (error) {
+    if (!(error instanceof TypeError)) throw error;
+    return CIRCULAR_PART_BYTES;
   }
+  return HELD_PART_OVERHEAD_BYTES + binary + (serialized === undefined ? 0 : encodedLength(serialized));
 }
 
 function stringifyToolValue(value: unknown): string {
@@ -174,44 +183,6 @@ function findLastUserMessage(
   return undefined;
 }
 
-function stopped(finishReason: unknown): unknown {
-  return isRecord(finishReason) ? { ...finishReason, unified: "stop" } : "stop";
-}
-
-/**
- * The model's result with a handler's reply as its whole turn. Tool calls are
- * dropped with the text, because a reply ends the checks that would have
- * screened them.
- */
-function withReply<TResult extends VercelGenerateResult & Record<string, unknown>>(
-  result: TResult,
-  text: string,
-): TResult {
-  const kept = (result.content ?? []).filter((part) => part?.type !== "text" && part?.type !== "tool-call");
-  return {
-    ...result,
-    ...(Array.isArray(result.content) ? { content: [{ type: "text", text }, ...kept] } : { text }),
-    ...(Array.isArray(result.toolCalls) ? { toolCalls: [] } : {}),
-    finishReason: stopped(result.finishReason),
-  };
-}
-
-/** Held stream parts with a handler's reply as their only text. */
-function withReplyText(held: readonly unknown[], text: string): unknown[] {
-  let replied = false;
-  return held.flatMap((chunk) => {
-    const part = chunk as StreamPart;
-    if (part?.type !== "text-delta") {
-      return [chunk];
-    }
-    if (replied) {
-      return [];
-    }
-    replied = true;
-    return [{ ...part, ...(part.textDelta === undefined ? { delta: text } : { textDelta: text }) }];
-  });
-}
-
 function promptChecks(prompt: ReadonlyArray<VercelPromptMessage>): Check[] {
   const last = prompt[prompt.length - 1];
   if (last === undefined) {
@@ -276,8 +247,9 @@ export interface FirewallMiddleware {
 
 export function createMiddleware(
   firewall: Firewall,
-  options: MiddlewareOptions = {},
+  middlewareOptions: MiddlewareOptions = {},
 ): FirewallMiddleware {
+  const options = withOutcomeSnapshot(middlewareOptions);
   const scanInput = options.scanInput ?? true;
   const scanOutput = options.scanOutput ?? true;
   const parallel = options.parallel ?? false;
@@ -289,7 +261,8 @@ export function createMiddleware(
   const background = (requestedMode === "shadow" || requestedMode === "warn") && options.failOpen !== false;
   firewall.rules(undefined, options.outcomes);
   const enforce = createEnforcer(firewall, options, { mode: requestedMode, background, parallel });
-  const holdsOutput = !background && firewall.rules(HookLabel.LLM_OUTPUT, options.outcomes).size > 0;
+  const holdsOutput = (requestedMode === undefined || requestedMode === "block")
+    && firewall.rules(HookLabel.LLM_OUTPUT, options.outcomes).size > 0;
 
   const guarded = async <T>(
     params: { prompt?: ReadonlyArray<VercelPromptMessage>; abortSignal?: AbortSignal },
@@ -300,12 +273,13 @@ export function createMiddleware(
     if (!scanInput) {
       return run();
     }
-    const decide = (proceed: () => Promise<T>): Promise<T> => enforce(
-      promptChecks(params.prompt ?? []), proceed, respond, params.abortSignal,
+    return alongside(
+      (join, decided) => enforce(promptChecks(params.prompt ?? []), join, respond, params.abortSignal, decided),
+      run,
+      parallel,
+      discard,
+      (reason) => abortUpstream(params, reason),
     );
-    return parallel
-      ? alongside(decide, run, discard, (reason) => abortUpstream(params, reason))
-      : decide(async () => run());
   };
 
   return {
@@ -358,8 +332,8 @@ export function createMiddleware(
           return streamed;
         },
         (content) => ({ stream: replyStream(model, replyText(content)) }) as unknown as TResult,
-        (started) => {
-          void started.stream.cancel().catch(() => undefined);
+        (discarded) => {
+          void discarded.stream.cancel().catch(() => undefined);
         },
       );
       if (!scanOutput || started !== streamed) {
@@ -399,14 +373,13 @@ export function createMiddleware(
               return;
             }
             try {
-              const parts = await enforce<unknown>(
+              const parts = await enforce<readonly unknown[]>(
                 [{ text: buffered, hook: HookLabel.LLM_OUTPUT }],
                 async () => release,
-                (content) => withReplyText(release, replyText(content)),
+                (content) => release.flatMap(repliedTurn(replyText(content))),
                 params.abortSignal as AbortSignal | undefined,
               );
-              (Array.isArray(parts) ? parts : withReplyText(release, replyText(parts)))
-                .forEach((chunk) => controller.enqueue(chunk));
+              parts.forEach((chunk) => controller.enqueue(chunk));
             } catch (err) {
               if (err instanceof FirewallBlockedException) {
                 controller.enqueue({ type: "error", error: err });

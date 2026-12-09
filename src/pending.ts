@@ -53,6 +53,7 @@ export class PendingVerdicts {
   private readonly outstanding = new Set<Promise<unknown>>();
   private readonly waiting: Array<() => void> = [];
   private unevaluated: Error | undefined;
+  private draining: Promise<void> | undefined;
   private running = 0;
   private background = 0;
 
@@ -93,11 +94,21 @@ export class PendingVerdicts {
   }
 
   /**
-   * Wait until every classification started so far has finished. Rejects once
-   * with a background classification's `OutcomesCompatibilityError`, which
-   * nothing else would surface.
+   * Wait until every classification started so far has finished. Rejects with
+   * the `OutcomesCompatibilityError` a background classification recorded,
+   * which nothing else would surface; every concurrent waiter sees it, and the
+   * next drain starts clean.
    */
   async drain(): Promise<void> {
+    do {
+      this.draining ??= this.settle().finally(() => {
+        this.draining = undefined;
+      });
+      await this.draining;
+    } while (this.outstanding.size > 0);
+  }
+
+  private async settle(): Promise<void> {
     while (this.outstanding.size > 0) {
       await Promise.allSettled([...this.outstanding]);
     }
@@ -190,30 +201,40 @@ export class PendingVerdicts {
 }
 
 /**
- * Run an operation beside the check that decides its result. `decide` resolves
- * with the operation's result, by calling `join`, or with a replacement. When it
- * replaces the result or either side fails, the operation is aborted and its
- * result discarded.
+ * Run an operation behind the check that decides its result: after it, or
+ * beside it when `parallel`. `decide` resolves with the operation's result, by
+ * calling `join`, or with a replacement, and calls `decided` when its verdict
+ * arrives. Until then a parallel operation's failure ends the call at once;
+ * after it the failure reaches the handlers through `join`. An operation whose
+ * result was not returned is aborted and its result discarded.
  */
 export async function alongside<T>(
-  decide: (join: () => Promise<T>) => Promise<T>,
+  decide: (join: () => Promise<T>, decided: () => void) => Promise<T>,
   run: () => PromiseLike<T>,
+  parallel: boolean,
   discard: (result: T) => void = () => undefined,
   abort: (reason: unknown) => void = () => undefined,
 ): Promise<T> {
-  const running = Promise.resolve().then(run);
-  const failed = new Promise<never>((_resolve, reject) => running.catch(reject));
-  let joined = false;
+  let produced: { readonly value: T } | undefined;
+  let running: Promise<T> | undefined;
+  const start = (): Promise<T> => running ??= Promise.resolve().then(run).then((value) => {
+    produced = { value };
+    return value;
+  });
+  let decided = !parallel;
+  const failed = parallel
+    ? new Promise<never>((_resolve, reject) => start().catch((error: unknown) => {
+      if (!decided) reject(error);
+    }))
+    : new Promise<never>(() => undefined);
   const drop = (reason: unknown): void => {
+    if (running === undefined) return;
     abort(reason);
     running.then(discard, () => undefined);
   };
   try {
-    const result = await Promise.race([failed, decide(() => {
-      joined = true;
-      return running;
-    })]);
-    if (!joined) {
+    const result = await Promise.race([failed, decide(start, () => { decided = true; })]);
+    if (produced === undefined || !Object.is(produced.value, result)) {
       drop(new DOMException("An outcome handler replaced the result", "AbortError"));
     }
     return result;

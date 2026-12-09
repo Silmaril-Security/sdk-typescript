@@ -26,6 +26,7 @@ import type {
 } from "../types.js";
 import { validateMode } from "../modes.js";
 import { Deferred, conversationId } from "../pending.js";
+import { withOutcomeSnapshot } from "../rules.js";
 import {
   extractTextFromDocuments,
   extractTextFromLLMResult,
@@ -118,7 +119,7 @@ export async function createLangChainHandler(
   firewall: Firewall,
   options: LangChainAdapterOptions = {},
 ): Promise<BaseCallbackHandler> {
-  return buildLangChainHandler(firewall, options);
+  return buildLangChainHandler(firewall, withOutcomeSnapshot(options));
 }
 
 async function buildLangChainHandler(
@@ -175,6 +176,7 @@ async function buildLangChainHandler(
   const outcomesKey = firewall.outcomesHash(
     FIREWALL_HOOK_TO_LABEL[FirewallHook.CHAT_MODEL_START], options.outcomes,
   );
+  outcomesKey.catch(() => undefined);
 
   const notify = (
     result: BlockResult,
@@ -196,9 +198,6 @@ async function buildLangChainHandler(
     });
   };
 
-  // A callback can stop a run but cannot return a value. A protected runnable
-  // catches the reply and returns it; a bare handler can only block. Resolves
-  // false when a handler let a blocked event continue, which is not a clean verdict.
   const report = async (
     result: BlockResult,
     text: string,
@@ -215,7 +214,6 @@ async function buildLangChainHandler(
       ...(toolName !== undefined ? { toolName } : {}),
       result,
     });
-    let continued = false;
     const returned = await firewall.enforce<unknown>({
       result,
       text,
@@ -227,15 +225,15 @@ async function buildLangChainHandler(
       block: () => {
         throw blocked();
       },
-      ...(hold === undefined ? {} : { respond: (content: unknown) => new OutcomeReply(blocked(), content) }),
-    }, async () => {
-      continued = true;
-      return undefined;
-    });
+      respond: (content: unknown) => {
+        if (hold === undefined) throw blocked();
+        return new OutcomeReply(blocked(), content);
+      },
+    }, async () => undefined);
     if (returned instanceof OutcomeReply) {
       throw returned;
     }
-    if (!continued) {
+    if (returned !== undefined) {
       throw hold === undefined ? blocked() : new OutcomeReply(blocked(), returned);
     }
     return result.action === "allow" || (requestedMode ?? result.mode ?? "block") !== "block";
@@ -246,11 +244,12 @@ async function buildLangChainHandler(
     hookLabel: HookLabel,
     runId: string,
     request: ClassifyOptions,
-    toolName?: string,
+    toolName: string | undefined,
+    queue: (call: () => Promise<BlockResult>) => Promise<BlockResult>,
   ): Promise<boolean> => {
     let result: BlockResult;
     try {
-      result = await firewall.classify(text, request);
+      result = await queue(() => firewall.classify(text, request));
     } catch (err) {
       if (isReviewCompatibilityError(err) || isOutcomesCompatibilityError(err)) {
         throw err;
@@ -301,9 +300,13 @@ async function buildLangChainHandler(
       ...(options.outcomes !== undefined ? { outcomes: options.outcomes } : {}),
     };
     const conversation = conversationId(request.metadata);
-    const check = async (): Promise<void> => {
-      if (await classifyEvent(text, hook, runId, request, toolName)) onAllowed?.();
+    const check = async (
+      queue: (call: () => Promise<BlockResult>) => Promise<BlockResult> = (call) => call(),
+    ): Promise<void> => {
+      if (await classifyEvent(text, hook, runId, request, toolName, queue)) onAllowed?.();
     };
+    const queued = (call: () => Promise<BlockResult>): Promise<BlockResult> =>
+      firewall.pending.submit(call, conversation);
     try {
       if (background) {
         void firewall.observe(text, request).then((result) => {
@@ -315,12 +318,12 @@ async function buildLangChainHandler(
       } else if (!parallel) {
         await check();
       } else if (DEFERRED_LABELS.has(hook)) {
-        const verdict = firewall.pending.submit(check, conversation);
+        const verdict = check(queued);
         deferred.add(threads.root(runId), verdict);
         hold?.add(HOLD, verdict);
       } else {
         await settle(runId);
-        await firewall.pending.submit(check, conversation);
+        await check(queued);
       }
     } catch (error) {
       finishRun(runId);
@@ -442,7 +445,7 @@ async function buildLangChainHandler(
       if (enabledHooks.has(FirewallHook.CHAT_MODEL_START)) {
         const lastUser = findLastUserMessage(batches.flat());
         const text = lastUser ? extractMessageText(lastUser.content).trim() : "";
-        const key = lastUser === undefined ? undefined : await verdictKey(lastUser, threads.get(runId), requestedMode, await outcomesKey);
+        const key = lastUser === undefined ? undefined : await verdictKey(lastUser, threads.get(runId), requestedMode, outcomesKey);
         if (text && firewall.verdicts.get(key) !== false) {
           await classify(text, FIREWALL_HOOK_TO_LABEL[FirewallHook.CHAT_MODEL_START], runId, undefined, () => {
             if (key !== undefined) firewall.verdicts.set(key, false);
@@ -629,19 +632,29 @@ async function* withheld<T>(upstream: AsyncIterable<T>, holds: readonly Deferred
   }
 }
 
+function isChatModel(runnable: unknown, isBinding: (thing: unknown) => thing is { bound: unknown }): boolean {
+  let inner = runnable;
+  while (isBinding(inner)) inner = inner.bound;
+  const model = inner as { _modelType?: unknown };
+  return typeof model._modelType === "function" && model._modelType() === "base_chat_model";
+}
+
 /** Protect a runnable using its actual invocation config, including direct model/tool calls. */
 export async function protectLangChainRunnable<RunInput, RunOutput, CallOptions extends RunnableConfig = RunnableConfig>(
   firewall: Firewall,
   runnable: Runnable<RunInput, RunOutput, CallOptions>,
-  options: LangChainAdapterOptions = {},
+  adapterOptions: LangChainAdapterOptions = {},
 ): Promise<RunnableBindingType<RunInput, RunOutput, CallOptions>> {
+  const options = withOutcomeSnapshot(adapterOptions);
   rejectConversationOptions(options);
+  firewall.rules(undefined, options.outcomes);
   const { RunnableBinding, RunnableRetry, ensureConfig, mergeConfigs } = await import("@langchain/core/runnables");
   const { IterableReadableStream } = await import("@langchain/core/utils/stream");
   const { AIMessage, AIMessageChunk } = await import("@langchain/core/messages");
+  const chatModel = isChatModel(runnable, RunnableBinding.isRunnableBinding);
   const replied = (error: unknown, text: (content: string) => unknown): RunOutput => {
     if (!(error instanceof OutcomeReply)) throw error;
-    return (typeof error.content === "string" ? text(error.content) : error.content) as RunOutput;
+    return (chatModel && typeof error.content === "string" ? text(error.content) : error.content) as RunOutput;
   };
   const configFactories = [async (config: RunnableConfig): Promise<RunnableConfig> => {
     const effective = ensureConfig(config);
@@ -694,8 +707,6 @@ export async function protectLangChainRunnable<RunInput, RunOutput, CallOptions 
           yield reply;
         })());
       }
-      // Chunks already delivered cannot be taken back, so a reply that arrives
-      // after them ends the stream as the block it stands for.
       const managed = async function* () {
         let delivered = false;
         try {

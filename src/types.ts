@@ -80,19 +80,24 @@ export interface OutcomeContext<TResult = unknown> {
   readonly signal: AbortSignal;
   /** Throws the `FirewallBlockedException` a rule without a handler throws. */
   block(): never;
-  /** Framework adapters only: a native reply or tool denial that replaces the protected call's result. */
-  respond?(content: unknown): TResult;
+  /**
+   * The reply that replaces the protected call's result: an adapter's native
+   * reply or tool denial, or the content itself in `protect()`. A bare
+   * LangChain.js callback handler cannot reply, so there it blocks.
+   */
+  respond(content: unknown): TResult;
 }
 
 /**
  * Runs when its outcome triggers in Block mode. `next()` continues to the next
- * triggered outcome and finally the protected call; returning without calling it
- * replaces the result, and a thrown error reaches the caller unchanged.
+ * triggered outcome and finally the protected call; a returned value replaces
+ * the result, returning nothing without calling `next()` keeps the block, and a
+ * thrown error reaches the caller unchanged.
  */
 export type OutcomeHandler<TResult = unknown> = (
   ctx: OutcomeContext<TResult>,
   next: () => Promise<TResult>,
-) => PromiseLike<TResult> | TResult;
+) => PromiseLike<TResult | void> | TResult | void;
 
 export interface OutcomeRule<TResult = unknown> {
   /** What the outcome means. Required for a custom outcome; not allowed on a built-in security outcome. */

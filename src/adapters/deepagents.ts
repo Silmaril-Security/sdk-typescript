@@ -1,7 +1,7 @@
 // Copyright (c) 2024-2026 Silmaril Security Inc. All rights reserved.
 
 /** Optional Deep Agents integration. Import from @silmaril-security/sdk/adapters/deepagents. */
-import { AIMessage, HumanMessage, ToolMessage, type BaseMessage } from "@langchain/core/messages";
+import { AIMessage, HumanMessage, ToolMessage, isBaseMessage, type BaseMessage } from "@langchain/core/messages";
 import { ensureConfig } from "@langchain/core/runnables";
 import type { StructuredTool } from "@langchain/core/tools";
 import { Command } from "@langchain/langgraph";
@@ -17,11 +17,12 @@ import {
 import { createAgent, createMiddleware, type CreateAgentParams } from "langchain";
 
 import type { Firewall } from "../firewall.js";
-import { isOutcomesCompatibilityError, isReviewCompatibilityError } from "../exceptions.js";
+import { FirewallBlockedException, isOutcomesCompatibilityError, isReviewCompatibilityError } from "../exceptions.js";
 import { replyText } from "./enforce.js";
 import { HookLabel } from "../hooks.js";
 import { validateMode } from "../modes.js";
 import { conversationId as conversationOf } from "../pending.js";
+import { withOutcomeSnapshot } from "../rules.js";
 import type { BlockResult, ClassifyEvent, ClassifyOptions, FirewallMode, Outcomes } from "../types.js";
 
 import { nativeThreadId, rejectConversationOptions } from "./thread-identity.js";
@@ -244,6 +245,11 @@ function textOf(message: { content: unknown }): string {
   return typeof message.content === "string" ? message.content : JSON.stringify(message.content);
 }
 
+/** The text of a handler's reply where a different message type is needed: a message's own text, anything else as written. */
+function replyContent(reply: unknown): string {
+  return isBaseMessage(reply) ? textOf(reply) : replyText(reply);
+}
+
 function textOfStructuredValue(value: unknown, seen = new WeakSet<object>()): string {
   if (value == null) return "";
   if (typeof value !== "object") return String(value);
@@ -345,7 +351,8 @@ function rewriteInPlace(message: AIMessage, content: AIMessage["content"]): void
   Object.assign(message.lc_kwargs, safe);
 }
 
-export function createDeepAgentsMiddleware(firewall: Firewall, options: DeepAgentsMiddlewareOptions = {}) {
+export function createDeepAgentsMiddleware(firewall: Firewall, middlewareOptions: DeepAgentsMiddlewareOptions = {}) {
+  const options = withOutcomeSnapshot(middlewareOptions);
   rejectConversationOptions(options);
   const maxBlockedAttempts = options.maxBlockedAttempts ?? 3;
   if (!Number.isInteger(maxBlockedAttempts) || maxBlockedAttempts < 1) {
@@ -357,12 +364,10 @@ export function createDeepAgentsMiddleware(firewall: Firewall, options: DeepAgen
   const background = (effectiveMode === "shadow" || effectiveMode === "warn") && options.failOpen !== false;
   const inputOutcomesKey = firewall.outcomesHash(HookLabel.USER_INPUT, options.outcomes);
   const notificationOutcomesKey = firewall.outcomesHash(HookLabel.TOOL_RESPONSE, options.outcomes);
+  inputOutcomesKey.catch(() => undefined);
+  notificationOutcomesKey.catch(() => undefined);
   const queued = parallel && !background;
 
-  const defaultBlock = new Error("blocked by the adapter's safe message");
-
-  // A handler that continues or replies is asked again next time, so only an
-  // allow or a default block is remembered.
   const decide = async (
     result: BlockResult, text: string, hook: HookLabel, request: ClassifyOptions,
     toolInput?: unknown, signal?: AbortSignal,
@@ -378,7 +383,12 @@ export function createDeepAgentsMiddleware(firewall: Firewall, options: DeepAgen
       }
     }
     if (!blocked || mode !== "block") return { enforce: false, mode, cacheable: true };
-    let continued = false;
+    const defaultBlock = new FirewallBlockedException({
+      promptText: text,
+      hook,
+      ...(toolName === undefined ? {} : { toolName }),
+      result,
+    });
     let returned: unknown;
     try {
       returned = await firewall.enforce<unknown>({
@@ -394,39 +404,44 @@ export function createDeepAgentsMiddleware(firewall: Firewall, options: DeepAgen
           throw defaultBlock;
         },
         respond: (content: unknown) => content,
-      }, async () => {
-        continued = true;
-        return undefined;
-      });
+      }, async () => undefined);
     } catch (error) {
       if (error !== defaultBlock) throw error;
       return { enforce: true, mode, cacheable: true };
     }
-    if (returned !== undefined) return { enforce: true, mode, reply: returned };
-    return continued ? { enforce: false, mode } : { enforce: true, mode, cacheable: true };
+    return returned === undefined ? { enforce: false, mode } : { enforce: true, mode, reply: returned };
   };
 
   const modelReply = (decision: Decision): AIMessage | Command => {
     const { reply } = decision;
     if (reply === undefined) return new AIMessage(SAFE_OUTPUT_MESSAGE);
-    return AIMessage.isInstance(reply) || reply instanceof Command ? reply : new AIMessage(replyText(reply));
+    return AIMessage.isInstance(reply) || reply instanceof Command ? reply : new AIMessage(replyContent(reply));
   };
 
   const toolReply = (decision: Decision, toolCallId: string, name: string | undefined, id?: string): ToolMessage => {
     const { reply } = decision;
     if (reply === undefined) return blockedToolMessage(toolCallId, name, id);
-    return ToolMessage.isInstance(reply) ? reply : new ToolMessage({
-      content: replyText(reply),
+    const own = ToolMessage.isInstance(reply) ? reply : undefined;
+    const named = name ?? own?.name;
+    const identified = id ?? own?.id;
+    return new ToolMessage({
+      content: own === undefined ? replyContent(reply) : own.content,
       tool_call_id: toolCallId,
-      ...(name === undefined ? {} : { name }),
-      ...(id === undefined ? {} : { id }),
+      ...(named === undefined ? {} : { name: named }),
+      ...(identified === undefined ? {} : { id: identified }),
+      ...(own?.artifact === undefined ? {} : { artifact: own.artifact }),
+      ...(own?.status === undefined ? {} : { status: own.status }),
+      ...(own === undefined ? {} : {
+        additional_kwargs: own.additional_kwargs,
+        response_metadata: own.response_metadata,
+      }),
     });
   };
 
   // The request is built when the check is prepared, so a queued check never reads live agent state.
   const prepare = (
     text: string, hook: HookLabel, conversationId: string | undefined, toolName?: string, toolInput?: unknown,
-  ): (() => Promise<Decision>) => {
+  ): ((queue: (call: () => Promise<BlockResult>) => Promise<BlockResult>) => Promise<Decision>) => {
     if (!text.trim()) return async () => ({ enforce: false, mode: effectiveMode });
     const config = ensureConfig();
     const request: ClassifyOptions = {
@@ -443,10 +458,10 @@ export function createDeepAgentsMiddleware(firewall: Firewall, options: DeepAgen
       });
       return async () => ({ enforce: false, mode: effectiveMode, observed });
     }
-    return async () => {
+    return async (queue) => {
       let result: BlockResult;
       try {
-        result = await firewall.classify(text, request);
+        result = await queue(() => firewall.classify(text, request));
       } catch (error) {
         if (isReviewCompatibilityError(error) || isOutcomesCompatibilityError(error)) throw error;
         if (options.failOpen === false) throw error;
@@ -460,7 +475,8 @@ export function createDeepAgentsMiddleware(firewall: Firewall, options: DeepAgen
     text: string, hook: HookLabel, conversationId: string | undefined, toolName?: string, toolInput?: unknown,
   ): Promise<Decision> => {
     const check = prepare(text, hook, conversationId, toolName, toolInput);
-    const decision = queued ? firewall.pending.submit(check, conversationOf({ conversationId })) : check();
+    const conversation = conversationOf({ conversationId });
+    const decision = check(queued ? (call) => firewall.pending.submit(call, conversation) : (call) => call());
     decision.catch(() => undefined);
     return decision;
   };
@@ -497,7 +513,7 @@ export function createDeepAgentsMiddleware(firewall: Firewall, options: DeepAgen
       const notifications: Array<{ index: number; key: string | undefined; decision: Promise<Decision> }> = [];
       for (const [index, message] of request.messages.entries()) {
         if (!remoteNotification(message)) continue;
-        const key = await verdictKey(message, conversationId, effectiveMode, await notificationOutcomesKey);
+        const key = await verdictKey(message, conversationId, effectiveMode, notificationOutcomesKey);
         const cached = firewall.verdicts.get(key);
         if (cached !== undefined) {
           if (cached) messages[index] = new HumanMessage({ content: SAFE_TOOL_MESSAGE, ...(message.id === undefined ? {} : { id: message.id }) });
@@ -513,7 +529,7 @@ export function createDeepAgentsMiddleware(firewall: Firewall, options: DeepAgen
       const blockedCount = history.slice(lastUserIndex + 1).filter(isBlockedToolMessage).length;
       const latestUserIndex = lastIndexWhere(request.messages, (message) => HumanMessage.isInstance(message) && !remoteNotification(message));
       const latestUser = latestUserIndex < 0 ? undefined : request.messages[latestUserIndex]!;
-      const inputKey = latestUser === undefined ? undefined : await verdictKey(latestUser, conversationId, effectiveMode, await inputOutcomesKey);
+      const inputKey = latestUser === undefined ? undefined : await verdictKey(latestUser, conversationId, effectiveMode, inputOutcomesKey);
       const checksInput = latestUser !== undefined
         && (blockedCount >= maxBlockedAttempts || firewall.verdicts.get(inputKey) !== false);
       // The blocked-attempt cap needs the verdict first, so the race stops once it is reached.
@@ -532,7 +548,7 @@ export function createDeepAgentsMiddleware(firewall: Firewall, options: DeepAgen
         if (verdict.enforce) {
           const message = request.messages[index]!;
           messages[index] = new HumanMessage({
-            content: verdict.reply === undefined ? SAFE_TOOL_MESSAGE : replyText(verdict.reply),
+            content: verdict.reply === undefined ? SAFE_TOOL_MESSAGE : replyContent(verdict.reply),
             ...(message.id === undefined ? {} : { id: message.id }),
           });
           changed = true;
@@ -555,6 +571,7 @@ export function createDeepAgentsMiddleware(firewall: Firewall, options: DeepAgen
         : undefined;
       const withState = (final: AIMessage | Command, raw: unknown): AIMessage | Command => {
         if (replacements.length === 0) return final;
+        if (final instanceof Command && final !== raw) return withReplacements(final, replacements);
         if (!AIMessage.isInstance(final) || final === raw) return new Command({ update: { messages: replacements } });
         if (AIMessage.isInstance(raw)) {
           rewriteInPlace(raw, final.content);
@@ -592,8 +609,6 @@ export function createDeepAgentsMiddleware(firewall: Firewall, options: DeepAgen
     wrapToolCall: async (request, handler) => {
       const conversationId = nativeThreadId(request.runtime, undefined, undefined, ensureConfig());
       const safe = (): ToolMessage => blockedToolMessage(request.toolCall.id ?? "", request.toolCall.name);
-      // A handler's reply is the tool's result, so the queued result check of
-      // the next model call must not screen it as one.
       const denied = async (verdict: Decision): Promise<ToolMessage> => {
         const message = toolReply(verdict, request.toolCall.id ?? "", request.toolCall.name);
         if (verdict.reply !== undefined && queued) {
@@ -617,6 +632,7 @@ export function createDeepAgentsMiddleware(firewall: Firewall, options: DeepAgen
         // Content cannot be inspected, but the backend still resolves the
         // enforcement mode. Observation modes retain the original result.
         const decision = await classify("[uninspectable tool result]", HookLabel.TOOL_RESPONSE, conversationId, request.toolCall.name);
+        if (decision.enforce) return denied(decision);
         return decision.mode === "block" ? safe() : stripAllowedMarker(result);
       }
       const decision = classify(resultText, HookLabel.TOOL_RESPONSE, conversationId, request.toolCall.name);
@@ -635,6 +651,23 @@ export function createDeepAgentsMiddleware(firewall: Firewall, options: DeepAgen
       }
       return stripAllowedMarker(result);
     },
+  });
+}
+
+/** A handler's `Command` reply that also replaces denied tool results in state, by message id. */
+function withReplacements(reply: Command, replacements: readonly ToolMessage[]): Command {
+  const update = reply.update;
+  const merged = Array.isArray(update)
+    ? [["messages", replacements] as [string, unknown], ...update]
+    : {
+      ...update,
+      messages: [...replacements, ...[(update as { messages?: unknown } | undefined)?.messages ?? []].flat()],
+    };
+  return new Command({
+    update: merged,
+    ...(reply.goto === undefined ? {} : { goto: reply.goto }),
+    ...(reply.graph === undefined ? {} : { graph: reply.graph }),
+    ...(reply.resume === undefined ? {} : { resume: reply.resume }),
   });
 }
 

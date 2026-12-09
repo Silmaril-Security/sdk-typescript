@@ -385,14 +385,25 @@ first and then custom outcomes in the order you declared them. A rule without a
 handler blocks. A handler chooses one of three things:
 
 - `return next()` continues to the next triggered outcome and finally to the
-  protected call. `next()` takes no arguments and can be called once; anything
-  else throws `FirewallMiddlewareError`.
-- Returning without calling `next()` replaces the result. In `protect()` the
-  value is your operation's result type. In an adapter, `ctx.respond(content)`
-  builds the adapter's own reply, and a string returned directly is treated the
-  same way.
+  protected call. A handler that awaits `next()` and returns nothing also
+  continues. `next()` takes no arguments and can be called once; anything else
+  throws `FirewallMiddlewareError`.
+- Returning a value replaces the result. In `protect()` the value is your
+  operation's result, and `ctx.respond(content)` returns `content`; a value
+  returned after `next()` has the operation's result still gets the output
+  check. In an adapter, `ctx.respond(content)` builds the adapter's own reply.
+  The Vercel AI SDK middleware also sends a string returned directly as reply
+  text and throws `FirewallMiddlewareError` for any other value it did not
+  build. The LangChain.js and Deep Agents adapters take a returned value as
+  `ctx.respond()` would.
 - Throwing, or calling `ctx.block()`, ends the call with that error. A handler's
   error reaches the caller unchanged and is never caught by `failOpen`.
+  Returning nothing without calling `next()` leaves the block standing, so a
+  handler that only logs or audits still blocks.
+
+Once the verdict has arrived, a failure of the protected call reaches the
+handlers through `next()`, which rejects with it, so a handler can catch it. A
+handler that does not call `next()` is not affected by it.
 
 Handlers do not run in Warn or Shadow mode, and `classify()` never runs them. A
 governance block, or a model block that names no outcome, ends the call before
@@ -402,24 +413,30 @@ What `ctx.respond(content)` becomes:
 
 | Surface | Reply |
 | --- | --- |
-| Vercel AI SDK middleware | A text result or text stream in place of the model call or of the model's turn. A reply to generated output drops that turn's tool calls with its text; in a stream it replaces the held text or the held tool call it answers. Content that is not a string is sent as JSON. |
-| `protectLangChainRunnable` | The result of `invoke()`: an `AIMessage` for a string, or the value as given. `stream()` and a piped stream yield it as the only chunk when nothing has been delivered yet. Where a reply cannot be returned, such as `batch()` or output that already streamed, the call ends with `FirewallBlockedException`. |
-| Deep Agents middleware | The model's turn (`AIMessage`) or the tool's `ToolMessage`. It does not count toward `maxBlockedAttempts`. |
-| `createLangChainHandler` | Not available. A callback cannot replace a result, so a handler that returns without `next()` blocks. |
+| Vercel AI SDK middleware | A text result or text stream in place of the model call or of the model's turn. A reply to generated output replaces the turn: its text becomes the reply, its tool calls are dropped and it finishes with `stop`. In a stream this applies to every part not yet released; parts released before the reply stay. Content that is not a string is sent as JSON. |
+| `protectLangChainRunnable` | The result of `invoke()`: an `AIMessage` for a string when the protected runnable is a chat model, or the value as given. `stream()` and a piped stream yield it as the only chunk when nothing has been delivered yet. Where a reply cannot be returned, such as `batch()` or output that already streamed, the call ends with `FirewallBlockedException`. Inside a LangGraph `ToolNode`, which turns tool errors into messages, a reply or block from a tool check reaches the model as an error message instead; use the Deep Agents middleware to reply for an agent's tools. |
+| Deep Agents middleware | The model's turn (`AIMessage`) or the tool's `ToolMessage`. A `ToolMessage` you return is bound to the tool call and message it replaces. It does not count toward `maxBlockedAttempts`. |
+| `createLangChainHandler` | A block. A callback cannot replace a result, so `ctx.respond()` and any returned value block. |
 
 In the Vercel AI SDK middleware with `parallel: true`, a reply or an error from
 an input handler aborts the model call that was started beside the check.
 
 The Vercel AI SDK 5 and 6 middleware holds streamed text until its verdict only
-when a rule applies to `llm_output`; otherwise text passes through as it
-arrives. Held stream parts are limited to 8 MiB in total.
+in Block mode, and only when a rule applies to `llm_output`; otherwise text
+passes through as it arrives. A custom outcome without `hooks` applies to
+`llm_output` too, so with one configured every streamed answer is held. Held
+stream parts are limited to 32 MiB in total, counted by their JSON size. That
+middleware checks tool calls in `generateText` only; streamed tool calls are
+checked by the AI SDK 7 middleware.
 
 ### Deployments that do not evaluate custom outcomes
 
 When a call sends custom outcomes and the deployment answers without evaluating
 them, or refuses them as invalid, the SDK throws `OutcomesCompatibilityError`
-instead of treating the answer as a pass. Fail-open adapters propagate it, and a background check
-reports it through `flush()`.
+instead of treating the answer as a pass. A deployment that serves only version
+1 of the classify API is never sent the outcomes. Fail-open adapters propagate
+the error, and a background check in Shadow or Warn mode reports it through
+`flush()`, which rejects with it once for every caller waiting at that moment.
 
 ## Options
 
@@ -640,7 +657,8 @@ history for the batch.
 ## Batch Classification
 
 `classifyBatch()` is deprecated. Send one `classify()` per input instead; a
-batch cannot carry custom outcomes.
+batch cannot carry custom outcomes, so on a client with custom outcomes it
+throws `OutcomesCompatibilityError`.
 
 Use `classifyBatch()` to classify up to 100 independent inputs in one call.
 Split larger workloads into batches of 100 or fewer inputs.
@@ -753,6 +771,8 @@ every check queued on the client to finish, foreground or background, for
 example before a serverless handler returns. `protect()` and the parallel or
 background checks of framework adapters are queued. Direct `classify()` calls
 are not, and `flush()` does not wait for the operation that `protect()` runs.
+`flush()` rejects with `OutcomesCompatibilityError` when a background check
+sent custom outcomes that the deployment did not evaluate.
 
 ## Migration Notes
 

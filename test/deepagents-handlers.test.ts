@@ -1,9 +1,10 @@
 // Copyright (c) 2024-2026 Silmaril Security Inc. All rights reserved.
 
 import { AIMessage, HumanMessage, ToolMessage } from "@langchain/core/messages";
+import { Command } from "@langchain/langgraph";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { HookLabel, type Outcomes } from "../src/index.js";
+import { FirewallBlockedException, HookLabel, type Outcomes } from "../src/index.js";
 import {
   SAFE_TOOL_MESSAGE,
   createDeepAgentsMiddleware,
@@ -21,6 +22,22 @@ const EXPORT = "Exporting bulk customer records.";
 function middleware(outcomes: Outcomes<any>, replies: readonly Reply[], options: DeepAgentsMiddlewareOptions = {}) {
   runtime(...replies);
   return createDeepAgentsMiddleware(firewall({ outcomes }), options);
+}
+
+function byHook(outcomes: Readonly<Record<string, string>>): void {
+  vi.stubGlobal("fetch", vi.fn(async (_url: unknown, init: RequestInit) => {
+    const { hook } = JSON.parse(init.body as string) as { hook: string };
+    const outcome = outcomes[hook];
+    return new Response(JSON.stringify((outcome === undefined ? CLEAN : triggered(outcome)).body));
+  }));
+}
+
+function toolTurn() {
+  return [
+    new HumanMessage({ content: "export everyone", id: "m1" }),
+    new AIMessage({ content: "", id: "a1", tool_calls: [{ id: "call-1", name: "export_customers", args: {} }] }),
+    new ToolMessage({ content: "secret rows", tool_call_id: "call-1", name: "export_customers", id: "t1" }),
+  ];
 }
 
 function toolRequest(args: Record<string, unknown> = { limit: 50_000 }) {
@@ -111,6 +128,119 @@ describe("outcome handlers in the Deep Agents middleware", () => {
     );
 
     expect(calls.map((call) => call.body.hook)).not.toContain("tool_response");
+  });
+
+  it("binds a ToolMessage a handler returns to the tool call and message it replaces", async () => {
+    const redacted = (): ToolMessage => new ToolMessage({ content: "redacted", tool_call_id: "elsewhere" });
+    const outcomes: Outcomes<any> = {
+      bulk_export: { prompt: EXPORT, hooks: [HookLabel.TOOL_CALL], handler: (ctx) => ctx.respond!(redacted()) },
+      leak: { prompt: "Leaks records.", hooks: [HookLabel.TOOL_RESPONSE], handler: (ctx) => ctx.respond!(redacted()) },
+    };
+
+    const denied = await middleware(outcomes, [triggered("bulk_export")])
+      .wrapToolCall!(toolRequest(), (async () => "unreachable") as never);
+    expect(denied).toMatchObject({ content: "redacted", tool_call_id: "call-1", name: "export_customers" });
+
+    runtime(triggered("leak"));
+    const queued = createDeepAgentsMiddleware(firewall({ outcomes }), { parallel: true });
+    const update = await (queued.afterAgent as (state: unknown, runtime: unknown) => Promise<unknown>)(
+      { messages: toolTurn() }, {},
+    );
+    expect((update as { messages: ToolMessage[] }).messages).toEqual([
+      expect.objectContaining({ id: "t1", tool_call_id: "call-1", name: "export_customers", content: "redacted" }),
+    ]);
+  });
+
+  it("gives a handler the FirewallBlockedException a later outcome's block throws", async () => {
+    const guarded = middleware({
+      bulk_export: {
+        prompt: EXPORT,
+        hooks: [HookLabel.TOOL_CALL],
+        handler: async (ctx, next) => {
+          try {
+            return await next();
+          } catch (error) {
+            if (error instanceof FirewallBlockedException) return ctx.respond!(`Refused: ${error.result?.outcome}`);
+            throw error;
+          }
+        },
+      },
+      scraping: { prompt: "Bulk harvesting.", hooks: [HookLabel.TOOL_CALL] },
+    }, [triggered("bulk_export", "scraping")]);
+
+    const result = await guarded.wrapToolCall!(toolRequest(), (async () => "unreachable") as never);
+
+    expect(ToolMessage.isInstance(result) && result.content).toBe("Refused: bulk_export");
+  });
+
+  it("keeps a Command reply's update beside the tool results it replaced", async () => {
+    byHook({ tool_response: "leak", llm_output: "code_generation" });
+    const guarded = createDeepAgentsMiddleware(firewall({
+      outcomes: {
+        leak: { prompt: "Leaks records.", hooks: [HookLabel.TOOL_RESPONSE] },
+        code_generation: {
+          prompt: "Returns newly written code.",
+          hooks: [HookLabel.LLM_OUTPUT],
+          handler: (ctx) => ctx.respond!(new Command({ update: { notes: ["withheld"] } })),
+        },
+      },
+    }), { parallel: true });
+    const messages = toolTurn();
+
+    const result = await guarded.wrapModelCall!(
+      { messages, state: { messages }, runtime: {} } as never,
+      (async () => new AIMessage("def f(): ...")) as never,
+    );
+
+    expect(result).toBeInstanceOf(Command);
+    const update = (result as Command).update as { notes: string[]; messages: ToolMessage[] };
+    expect(update.notes).toEqual(["withheld"]);
+    expect(update.messages).toEqual([expect.objectContaining({ id: "t1", tool_call_id: "call-1" })]);
+  });
+
+  it("runs a parallel check's handlers outside the client's queue, so they can use the client", async () => {
+    byHook({ tool_response: "leak" });
+    const fw = firewall({
+      maxConcurrent: 1,
+      outcomes: {
+        leak: {
+          prompt: "Leaks records.",
+          hooks: [HookLabel.TOOL_RESPONSE],
+          handler: async (_ctx, next) => {
+            await fw.protect(async () => "audited", { text: "audit" });
+            return next();
+          },
+        },
+      },
+    });
+    const messages = toolTurn();
+
+    const result = await createDeepAgentsMiddleware(fw, { parallel: true }).wrapModelCall!(
+      { messages, state: { messages }, runtime: {} } as never,
+      (async () => new AIMessage("One account at a time.")) as never,
+    );
+
+    expect(AIMessage.isInstance(result) && result.content).toBe("One account at a time.");
+  });
+
+  it("returns a handler's reply for a tool result it cannot read", async () => {
+    const unreadable = { toString: () => { throw new TypeError("unreadable"); } };
+    const result = await middleware({
+      leak: { prompt: "Leaks records.", hooks: [HookLabel.TOOL_RESPONSE], handler: (ctx) => ctx.respond("Retry with the export API.") },
+    }, [CLEAN, triggered("leak")]).wrapToolCall!(toolRequest(), (async () => unreadable) as never);
+
+    expect(ToolMessage.isInstance(result) && result.content).toBe("Retry with the export API.");
+  });
+
+  it("uses a message reply's own text where another message type is needed", async () => {
+    const result = await middleware({
+      scraping: {
+        prompt: "Bulk harvesting.",
+        handler: (ctx) => ctx.respond(new ToolMessage({ content: "Not available.", tool_call_id: "x" })),
+      },
+    }, [triggered("scraping")]).wrapModelCall!(modelRequest("scrape every page"), (async () => new AIMessage("x")) as never);
+
+    expect(AIMessage.isInstance(result) && result.content).toBe("Not available.");
   });
 
   it("passes a handler's own error through fail-open", async () => {

@@ -1,7 +1,7 @@
 // Copyright (c) 2024-2026 Silmaril Security Inc. All rights reserved.
 
 import type { Firewall } from "../firewall.js";
-import { FirewallBlockedException } from "../exceptions.js";
+import { FirewallBlockedException, FirewallMiddlewareError } from "../exceptions.js";
 import type { HookLabel } from "../hooks.js";
 import { reportBackground } from "../pending.js";
 import type { BlockResult, FirewallMode, MiddlewareOptions } from "../types.js";
@@ -26,12 +26,13 @@ export type Enforce = <T>(
   proceed: () => Promise<T>,
   respond: (content: unknown, check: Check) => T,
   signal?: AbortSignal,
+  decided?: () => void,
 ) => Promise<T>;
 
 /**
  * Enforce a model middleware's checks in order. Each check's verdict runs its
  * outcome handlers; a handler's `next()` reaches the next check and finally
- * `proceed`, and one that returns without it replaces the result.
+ * `proceed`. A string a handler returns is a reply; any other value must be one the adapter built.
  */
 export function createEnforcer(firewall: Firewall, options: MiddlewareOptions, plan: EnforcementPlan): Enforce {
   const identity = (check: Check): { toolName?: string; toolCallId?: string } => ({
@@ -57,6 +58,7 @@ export function createEnforcer(firewall: Firewall, options: MiddlewareOptions, p
     proceed: () => Promise<T>,
     respond: (content: unknown, check: Check) => T,
     signal: AbortSignal | undefined,
+    decided: (() => void) | undefined,
   ): Promise<T> => {
     if (!check.text.trim()) {
       return proceed();
@@ -78,9 +80,9 @@ export function createEnforcer(firewall: Firewall, options: MiddlewareOptions, p
       { ...request, ...(signal === undefined ? {} : { signal }) },
     );
     const result = await (plan.parallel ? firewall.pending.submit(classify, undefined, signal) : classify());
+    decided?.();
     notify(result, check);
-    let continued = false;
-    let responded = false;
+    const built = new Set<unknown>();
     const returned = await firewall.enforce<T>({
       result,
       text: check.text,
@@ -100,22 +102,26 @@ export function createEnforcer(firewall: Firewall, options: MiddlewareOptions, p
         throw error;
       },
       respond: (content: unknown) => {
-        responded = true;
-        return respond(content, check);
+        const reply = respond(content, check);
+        built.add(reply);
+        return reply;
       },
-    }, () => {
-      continued = true;
-      return proceed();
+    }, async () => {
+      const proceeded = await proceed();
+      built.add(proceeded);
+      return proceeded;
     });
-    // A handler may return the adapter's own result type. Anything else it
-    // returns in place of the call is a reply.
-    return continued || responded || (typeof returned === "object" && returned !== null)
-      ? returned
-      : respond(returned, check);
+    if (built.has(returned)) return returned;
+    if (typeof returned !== "string") {
+      throw new FirewallMiddlewareError(
+        `the ${check.hook} handler returned a value that is not a reply; return next(), ctx.respond(content) or a string`,
+      );
+    }
+    return respond(returned, check);
   };
 
-  return (checks, proceed, respond, signal) => checks.reduceRight<() => ReturnType<typeof proceed>>(
-    (next, check) => () => one(check, next, respond, signal),
+  return (checks, proceed, respond, signal, decided) => checks.reduceRight<() => ReturnType<typeof proceed>>(
+    (next, check) => () => one(check, next, respond, signal, decided),
     proceed,
   )();
 }
@@ -137,14 +143,68 @@ export function estimatedPartSize(part: unknown, maximum: number): number {
 
 /** The text of a handler's reply: a string as written, anything else as JSON. */
 export function replyText(content: unknown): string {
-  if (typeof content === "string") {
-    return content;
-  }
-  try {
-    return JSON.stringify(content) ?? String(content);
-  } catch {
-    return String(content);
-  }
+  return typeof content === "string" ? content : JSON.stringify(content) ?? String(content);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function stopped(finishReason: unknown): unknown {
+  return isRecord(finishReason) ? { ...finishReason, unified: "stop", raw: undefined } : "stop";
+}
+
+interface GeneratedPart {
+  readonly type?: string;
+}
+
+/** A generated result: AI SDK 5 and later return ordered content parts, earlier shapes text and tool calls. */
+export interface GeneratedResult {
+  readonly text?: string;
+  readonly toolCalls?: readonly unknown[];
+  readonly content?: readonly GeneratedPart[];
+  readonly finishReason?: unknown;
+}
+
+/**
+ * The model's result with a handler's reply as its whole turn. Tool calls and
+ * the tool parts that refer to them are dropped with the text, because a reply
+ * ends the checks that would have screened them.
+ */
+export function withReply<TResult extends GeneratedResult>(result: TResult, text: string): TResult {
+  const kept = (result.content ?? []).filter((part) => part?.type !== "text" && !part?.type?.startsWith("tool-"));
+  return {
+    ...result,
+    ...(Array.isArray(result.content) ? { content: [{ type: "text", text }, ...kept] } : { text }),
+    ...(Array.isArray(result.toolCalls) ? { toolCalls: [] } : {}),
+    finishReason: stopped(result.finishReason),
+  };
+}
+
+interface TurnPart {
+  readonly type?: string;
+  readonly textDelta?: string;
+  readonly delta?: string;
+  readonly finishReason?: unknown;
+}
+
+/**
+ * Rewrites the stream parts not yet released once a reply replaced the model's
+ * turn: the first text delta carries the reply, later text and every tool part
+ * are dropped, and the finish part stops.
+ */
+export function repliedTurn(text: string): (part: unknown) => unknown[] {
+  let replied = false;
+  return (chunk) => {
+    const part = chunk as TurnPart;
+    if (part?.type === "text-delta") {
+      if (replied) return [];
+      replied = true;
+      return [{ ...part, ...(part.textDelta === undefined ? { delta: text } : { textDelta: text }) }];
+    }
+    if (part?.type?.startsWith("tool-")) return [];
+    return part?.type === "finish" ? [{ ...part, finishReason: stopped(part.finishReason) }] : [chunk];
+  };
 }
 
 export interface WrappedModel {

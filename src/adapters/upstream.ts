@@ -24,7 +24,6 @@ function either(caller: AbortSignal | undefined, controller: AbortController): A
   if (caller === undefined) {
     return controller.signal;
   }
-  // Node 20.0 to 20.2 predate AbortSignal.any.
   const any = (AbortSignal as { any?: (signals: AbortSignal[]) => AbortSignal }).any;
   if (any !== undefined) {
     return any.call(AbortSignal, [caller, controller.signal]);

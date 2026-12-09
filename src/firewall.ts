@@ -21,7 +21,16 @@ import {
   retryBudget,
   validateLimit,
 } from "./pending.js";
-import { mergeOutcomes, outcomesHash, rulesFor, runHandlers, wireOutcomes, type Rules } from "./rules.js";
+import {
+  mergeOutcomes,
+  outcomesHash,
+  rulesFor,
+  runHandlers,
+  snapshotOutcomes,
+  wireOutcomes,
+  withOutcomeSnapshot,
+  type Rules,
+} from "./rules.js";
 import { sanitizeText } from "./sanitization.js";
 import { Remembered } from "./verdicts.js";
 import { isPythonNonblankString } from "./validation.js";
@@ -288,7 +297,7 @@ function adaptVersion1Prediction(prediction: Record<string, unknown>): Record<st
     confidence: null,
     severity: null,
     outcome,
-    outcomes: outcome === null ? null : [outcome],
+    outcomes: typeof outcome === "string" ? [outcome] : null,
     governance: prediction.governance ?? null,
     model_id: prediction.model_id ?? null,
   };
@@ -309,7 +318,7 @@ function wireCopy<T>(value: T): T {
 /** Copy caller-owned request data so a queued classification never reads it after the caller continues. */
 function snapshotRequest(options: ClassifyOptions): ClassifyOptions {
   return {
-    ...options,
+    ...withOutcomeSnapshot(options),
     ...(options.metadata === undefined ? {} : { metadata: wireCopy(options.metadata) }),
     ...(options.governance === undefined ? {} : { governance: wireCopy(options.governance) }),
   };
@@ -738,8 +747,8 @@ export class Firewall {
     this.mode = validateMode(options.mode) ?? legacyMode(options.shadowMode);
     this.review = validateReview(options.review, "review");
     this.shadowMode = this.mode === "shadow";
-    mergeOutcomes(options.outcomes);
-    this.outcomes = options.outcomes;
+    this.outcomes = snapshotOutcomes(options.outcomes);
+    mergeOutcomes(this.outcomes);
     this.pending = new PendingVerdicts(
       validateLimit("maxConcurrent", options.maxConcurrent ?? DEFAULT_MAX_CONCURRENT),
       validateLimit("maxQueued", options.maxQueued ?? DEFAULT_MAX_QUEUED),
@@ -781,7 +790,7 @@ export class Firewall {
   /**
    * Run an operation while its input is classified and withhold a blocked result.
    * In Block mode each triggered outcome's handler runs in order; one that returns
-   * without calling `next()` replaces the result. The operation's signal aborts
+   * a value replaces the result. The operation's signal aborts
    * when a block or a replacement arrives before it finishes, and when the
    * caller's `signal` aborts at any point before `protect()` settles.
    */
@@ -822,23 +831,33 @@ export class Firewall {
         callerSignal?.throwIfAborted();
         return operation(controller.signal);
       });
+      let decided = false;
       let joined = false;
-      const join = (): Promise<TResult> => {
-        joined = true;
-        return started;
-      };
-      const failed = new Promise<never>((_resolve, reject) => started.catch(reject));
+      let produced: { readonly value: TResult } | undefined;
+      started.then((value) => { produced = { value }; }, () => undefined);
+      const failed = new Promise<never>((_resolve, reject) => started.catch((error: unknown) => {
+        if (decided) return;
+        controller.abort(error);
+        reject(error);
+      }));
       const result = await caller.until(Promise.race([
         failed,
         this.pending.submit(() => this.classify(text, input), conversation, input.signal)
-          .then((verdict) => this.dispatch(verdict, text, input, controller.signal, join))
+          .then((verdict) => {
+            controller.signal.throwIfAborted();
+            decided = true;
+            return this.dispatch(verdict, text, input, controller.signal, () => {
+              joined = true;
+              return started;
+            });
+          })
           .catch((error: unknown) => {
             controller.abort(error);
             throw error;
           }),
       ]));
       callerSignal?.throwIfAborted();
-      if (!joined) {
+      if (!joined || produced === undefined) {
         controller.abort(new DOMException("An outcome handler replaced the result", "AbortError"));
         return result;
       }
@@ -924,6 +943,7 @@ export class Firewall {
           result,
         });
       },
+      respond: (content) => content as TResult,
     }, proceed);
   }
 
@@ -933,6 +953,9 @@ export class Firewall {
     options: ClassifyBatchOptions = {},
   ): Promise<BlockResult[]> {
     options.signal?.throwIfAborted();
+    if (wireOutcomes(mergeOutcomes(this.outcomes)) !== undefined) {
+      throw new OutcomesCompatibilityError("classifyBatch() cannot send custom outcomes; send one classify() per input");
+    }
     if (texts.length === 0) {
       throw new Error("Firewall: texts must not be empty");
     }
@@ -1018,6 +1041,7 @@ export class Firewall {
     // passed in.
     const body = JSON.stringify(payload);
     const outcomesSent = "outcomes" in payload;
+    const version1Body = outcomesSent ? JSON.stringify({ ...payload, outcomes: undefined }) : body;
     const decode = (response: unknown): BlockResult[] => blockResultsFromResponse(
       response,
       "texts" in payload ? payload.texts.length : 1,
@@ -1025,11 +1049,14 @@ export class Firewall {
       requestedReview,
       outcomesSent,
     );
-    const unevaluated = (): OutcomesCompatibilityError =>
-      new OutcomesCompatibilityError("this deployment serves only version 1 of the classify API");
+    const unevaluated = (cause?: unknown): OutcomesCompatibilityError => new OutcomesCompatibilityError(
+      "this deployment serves only version 1 of the classify API",
+      cause === undefined ? undefined : { cause },
+    );
     if (this.version1Only && outcomesSent) {
       throw unevaluated();
     }
+    let unserved: unknown;
     if (!this.version1Only) {
       try {
         return decode(await this.postWithRetry(this.endpoints.version2, body, callerSignal));
@@ -1043,12 +1070,13 @@ export class Firewall {
         if (!(error instanceof SilmarilApiError) || !VERSION_1_FALLBACK_STATUSES.has(error.status)) {
           throw error;
         }
+        unserved = error;
       }
     }
-    const results = decode(await this.postWithRetry(this.endpoints.version1, body, callerSignal));
+    const results = decode(await this.postWithRetry(this.endpoints.version1, version1Body, callerSignal));
     this.version1Only = true;
     if (outcomesSent) {
-      throw unevaluated();
+      throw unevaluated(unserved);
     }
     return results;
   }

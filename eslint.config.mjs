@@ -36,7 +36,7 @@ export default defineConfig([
     },
   },
   {
-    files: ["test/ai7-contract/*.mjs"],
+    files: ["test/ai7-contract/*.mjs", "test/ai-v3-contract/*.mjs"],
     languageOptions: {
       parserOptions: { project: null },
     },

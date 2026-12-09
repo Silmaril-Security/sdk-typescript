@@ -79,9 +79,10 @@ describe("custom outcomes on the wire", () => {
 
   it("sends no outcomes field without a custom rule, and none on a batch", async () => {
     const calls = runtime({ body: decisions(allowed()) });
+    const builtIn = firewall({ outcomes: { secret_exposure: { handler: (ctx) => ctx.block() } } });
 
-    await firewall({ outcomes: { secret_exposure: { handler: (ctx) => ctx.block() } } }).classify("event");
-    await firewall({ outcomes: { scraping: SCRAPING } }).classifyBatch(["event"]);
+    await builtIn.classify("event");
+    await builtIn.classifyBatch(["event"]);
 
     expect(calls.map((call) => "outcomes" in call.body)).toEqual([false, false]);
   });
@@ -107,6 +108,33 @@ describe("custom outcomes on the wire", () => {
     expect(() => firewall({ outcomes })).toThrow(message);
     await expect(firewall().classify("event", { outcomes })).rejects.toThrow(message);
   });
+
+  it.each([
+    [{ scraping: undefined }, "must be a prompt string or a rule object"],
+    [{ scraping: [SCRAPING] }, "must be a prompt string or a rule object"],
+    [{ scraping: { prompt: SCRAPING, hooks: "user_input" } }, "hooks must be a non-empty list of hook labels"],
+    [{ scraping: { prompt: SCRAPING, hooks: ["user-input"] } }, "hooks must be a non-empty list of hook labels"],
+    [{ scraping: { prompt: SCRAPING, hooks: [] } }, "hooks must be a non-empty list of hook labels"],
+    [{ scraping: "Truncated emoji \uD83D" }, "prompt is not valid Unicode text"],
+    [{ scraping: { prompt: SCRAPING, handler: "block" } }, "handler must be a function"],
+  ])("refuses the malformed rule %j", (outcomes, message) => {
+    expect(() => firewall({ outcomes: outcomes as never })).toThrow(message);
+  });
+
+  it("keeps the rules it was given, whatever later happens to the caller's objects", async () => {
+    const calls = runtime(CLEAN);
+    const rule = { prompt: SCRAPING, hooks: [HookLabel.USER_INPUT] as HookLabel[] };
+    const outcomes: Record<string, unknown> = { scraping: rule };
+    const fw = firewall({ outcomes: outcomes as never });
+    outcomes.Bad = "y";
+    rule.prompt = "Changed.";
+    rule.hooks.push(HookLabel.TOOL_CALL);
+
+    await fw.classify("event", { hook: HookLabel.USER_INPUT });
+    await fw.classify("event", { hook: HookLabel.TOOL_CALL });
+
+    expect(calls.map((call) => call.body.outcomes)).toEqual([{ scraping: SCRAPING }, undefined]);
+  });
 });
 
 describe("a deployment that did not evaluate custom outcomes", () => {
@@ -119,17 +147,53 @@ describe("a deployment that did not evaluate custom outcomes", () => {
     expect(isOutcomesCompatibilityError(error)).toBe(true);
   });
 
-  it("is an error when the call falls back to version 1, and at once after that", async () => {
+  it("is an error when the deployment serves only version 1, which is never sent the outcomes", async () => {
     const calls = runtime(
       { status: 404, body: {} },
       { body: { prediction: "BENIGN", score: 0, threshold: 0.5, outcome_scores: {} } },
     );
+    const fw = firewall();
+    const outcomes = { scraping: SCRAPING };
+
+    const error = await fw.classify("event", { outcomes }).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(OutcomesCompatibilityError);
+    expect((error as Error).cause).toMatchObject({ status: 404 });
+    await expect(fw.classify("event", { outcomes })).rejects.toBeInstanceOf(OutcomesCompatibilityError);
+    await expect(fw.classify("event")).resolves.toMatchObject({ action: "allow" });
+
+    expect(calls.map((call) => new URL(call.url).pathname)).toEqual(["/v2/classify", "/classify", "/classify"]);
+    expect(calls[1]!.body).not.toHaveProperty("outcomes");
+  });
+
+  it("does not remember a version 1 fallback that failed", async () => {
+    const calls = runtime(
+      { status: 404, body: {} },
+      { status: 401, body: { detail: "unauthorized" } },
+      { status: 404, body: {} },
+      { status: 401, body: { detail: "unauthorized" } },
+    );
     const fw = firewall({ outcomes: { scraping: SCRAPING } });
 
-    await expect(fw.classify("event")).rejects.toBeInstanceOf(OutcomesCompatibilityError);
-    await expect(fw.classify("event")).rejects.toBeInstanceOf(OutcomesCompatibilityError);
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const error = await fw.classify("event").catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(SilmarilApiError);
+      expect(error).toMatchObject({ status: 401 });
+    }
+    expect(calls.map((call) => new URL(call.url).pathname))
+      .toEqual(["/v2/classify", "/classify", "/v2/classify", "/classify"]);
+  });
 
-    expect(calls.map((call) => new URL(call.url).pathname)).toEqual(["/v2/classify", "/classify"]);
+  it("reads a version 1 verdict whose primary outcome is not a string", async () => {
+    runtime(
+      { status: 404, body: {} },
+      { body: { prediction: "MALICIOUS", score: 1, threshold: 0.5, outcome_scores: { x: 1 }, primary_outcome: 7 } },
+    );
+
+    const result = await firewall().classify("event");
+
+    expect(result.action).toBe("block");
+    expect(result.outcome).toBeUndefined();
+    expect(result.outcomes).toBeUndefined();
   });
 
   it("is an error when the deployment refuses the outcomes, and a fail-open adapter does not hide it", async () => {
@@ -159,6 +223,14 @@ describe("a deployment that did not evaluate custom outcomes", () => {
     }
   });
 
+  it("is an error to batch on a client with custom outcomes", async () => {
+    const calls = runtime(CLEAN);
+
+    await expect(firewall({ outcomes: { scraping: SCRAPING } }).classifyBatch(["a", "b"]))
+      .rejects.toBeInstanceOf(OutcomesCompatibilityError);
+    expect(calls).toHaveLength(0);
+  });
+
   it("is not an error when no custom outcome was sent", async () => {
     runtime({ body: decisions(blocked({ outcome: "secret_exposure" })) });
 
@@ -174,7 +246,10 @@ describe("a deployment that did not evaluate custom outcomes", () => {
 
     await expect(fw.protect(async () => "answer", { text: "prompt" })).resolves.toBe("answer");
 
-    await expect(fw.flush()).rejects.toBeInstanceOf(OutcomesCompatibilityError);
+    const waiters = await Promise.allSettled([fw.flush(), fw.flush()]);
+    expect(waiters.map((waiter) => waiter.status)).toEqual(["rejected", "rejected"]);
+    expect(waiters.map((waiter) => (waiter as PromiseRejectedResult).reason))
+      .toEqual([expect.any(OutcomesCompatibilityError), expect.any(OutcomesCompatibilityError)]);
     await expect(fw.flush()).resolves.toBeUndefined();
     expect(warn).toHaveBeenCalledWith(
       "silmaril.firewall: background classification failed",
@@ -197,12 +272,12 @@ describe("outcome handlers in protect()", () => {
     });
   });
 
-  it("runs handlers in the verdict's order and joins the operation on the last next()", async () => {
-    runtime(triggered("secret_exposure", "bulk_export", "scraping"));
+  it("runs built-in outcomes first, then custom outcomes as declared, and joins the operation on the last next()", async () => {
+    runtime(triggered("bulk_export", "scraping", "secret_exposure"));
     const seen: unknown[] = [];
     const record = (ctx: OutcomeContext<string>, next: () => Promise<string>): Promise<string> => {
       seen.push({ outcome: ctx.outcome, hook: ctx.hook, text: ctx.text, toolName: ctx.toolName, metadata: ctx.metadata });
-      expect(ctx.result.outcomes).toEqual(["secret_exposure", "bulk_export", "scraping"]);
+      expect(ctx.result.outcomes).toEqual(["bulk_export", "scraping", "secret_exposure"]);
       return next();
     };
     const fw = firewall({
@@ -220,7 +295,7 @@ describe("outcome handlers in protect()", () => {
     });
 
     expect(answer).toBe("answer");
-    expect(seen).toEqual(["secret_exposure", "bulk_export", "scraping"].map((outcome) => ({
+    expect(seen).toEqual(["secret_exposure", "scraping", "bulk_export"].map((outcome) => ({
       outcome,
       hook: HookLabel.USER_INPUT,
       text: "prompt",
@@ -242,6 +317,142 @@ describe("outcome handlers in protect()", () => {
 
     expect(answer).toBe("manual review");
     expect(aborted).toBe(true);
+  });
+
+  it("keeps the block when a handler returns nothing without calling next()", async () => {
+    runtime(triggered("scraping"));
+    const audited: string[] = [];
+    const operation = vi.fn(async () => "answer");
+    const fw = firewall({
+      outcomes: { scraping: { prompt: SCRAPING, handler: (ctx) => { audited.push(ctx.outcome); } } },
+    });
+
+    await expect(fw.protect(operation, INPUT)).rejects.toBeInstanceOf(FirewallBlockedException);
+    expect(audited).toEqual(["scraping"]);
+  });
+
+  it("lets a handler that joined the operation recover from its failure", async () => {
+    runtime(triggered("scraping"));
+    const failing = (): Promise<string> => new Promise((_resolve, reject) => {
+      setTimeout(() => reject(new RangeError("rate limited")), 20);
+    });
+
+    const answer = await firewall().protect<string>(failing, {
+      ...INPUT,
+      outcomes: {
+        scraping: {
+          prompt: SCRAPING,
+          handler: async (_ctx, next) => {
+            try {
+              return await next();
+            } catch {
+              return "fallback";
+            }
+          },
+        },
+      },
+    });
+
+    expect(answer).toBe("fallback");
+  });
+
+  it("returns a handler's replacement although the operation fails while the handler runs", async () => {
+    runtime(triggered("scraping"));
+    const failing = (): Promise<string> => new Promise((_resolve, reject) => {
+      setTimeout(() => reject(new RangeError("rate limited")), 10);
+    });
+
+    const answer = await firewall().protect<string>(failing, {
+      ...INPUT,
+      outcomes: {
+        scraping: {
+          prompt: SCRAPING,
+          handler: async () => {
+            await new Promise((resolve) => setTimeout(resolve, 30));
+            return "manual review";
+          },
+        },
+      },
+    });
+
+    expect(answer).toBe("manual review");
+  });
+
+  it("runs no handler once the operation has failed before its verdict", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      return new Response(JSON.stringify(triggered("scraping").body));
+    }));
+    const handler = vi.fn((_ctx: OutcomeContext<string>, next: () => Promise<string>) => next());
+
+    await expect(firewall().protect<string>(async () => { throw new RangeError("failed"); }, {
+      ...INPUT,
+      outcomes: { scraping: { prompt: SCRAPING, handler } },
+    })).rejects.toBeInstanceOf(RangeError);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    expect(handler).not.toHaveBeenCalled();
+  });
+
+  it("refuses a next() called after its handler returned", async () => {
+    runtime(triggered("scraping"));
+    let late: (() => Promise<string>) | undefined;
+    const operation = vi.fn(async () => "answer");
+
+    await expect(firewall().protect<string>(operation, {
+      ...INPUT,
+      outcomes: { scraping: { prompt: SCRAPING, handler: (_ctx, next) => { late = next; } } },
+    })).rejects.toBeInstanceOf(FirewallBlockedException);
+
+    expect(() => late!()).toThrow(FirewallMiddlewareError);
+  });
+
+  it("returns what a client rule's handler responds with from protect()", async () => {
+    runtime(triggered("scraping"));
+    const fw = firewall({ outcomes: { scraping: { prompt: SCRAPING, handler: (ctx) => ctx.respond("Not available.") } } });
+
+    await expect(fw.protect(async () => "answer", INPUT)).resolves.toBe("Not available.");
+  });
+
+  it("checks the output of a result a handler returned after joining the operation", async () => {
+    const calls = runtime(triggered("tagging"), triggered("secret_exposure"));
+    const operation = vi.fn(async (_signal: AbortSignal) => ({ text: "the secret is hunter2" }));
+
+    const tagged = firewall().protect(operation, {
+      ...INPUT,
+      output: (result) => result.text,
+      outcomes: {
+        tagging: { prompt: "Needs a tag.", handler: async (_ctx, next) => ({ ...(await next()), tagged: true }) },
+      },
+    });
+
+    await expect(tagged).rejects.toBeInstanceOf(FirewallBlockedException);
+    expect(calls).toHaveLength(2);
+    expect(operation.mock.calls[0]![0].aborted).toBe(false);
+  });
+
+  it("types a handler that awaits next() and returns nothing for a typed operation", async () => {
+    runtime(triggered("scraping"));
+
+    const answer = await firewall().protect<string>(async () => "done", {
+      ...INPUT,
+      outcomes: { scraping: { prompt: SCRAPING, handler: async (_ctx, next) => { await next(); } } },
+    });
+
+    expect(answer).toBe("done");
+  });
+
+  it("settles the outcomes a handler started and then replaced", async () => {
+    runtime(triggered("scraping", "bulk_export"));
+    const fw = firewall({
+      outcomes: {
+        scraping: { prompt: SCRAPING, handler: (_ctx, next) => { void next(); return "replaced"; } },
+        bulk_export: EXPORT,
+      },
+    });
+
+    await expect(fw.protect(async () => "answer", INPUT)).resolves.toBe("replaced");
+    await new Promise((resolve) => setTimeout(resolve, 0));
   });
 
   it("lets a later outcome's handler block after an earlier one continued", async () => {
@@ -460,7 +671,10 @@ describe("custom outcomes through the framework adapters", () => {
       .not.toBe(client);
     expect(await firewall().outcomesHash(input, { secret_exposure: { handler: (ctx) => ctx.block() } }))
       .toMatch(/^[0-9a-f]{64}$/);
-    expect(await verdictKey(message, "thread", "block", none)).toBe(await verdictKey(message, "thread", "block"));
-    expect(await verdictKey(message, "thread", "block", client)).not.toBe(await verdictKey(message, "thread", "block"));
+    expect(await verdictKey(message, "thread", "block", Promise.resolve(none)))
+      .toBe(await verdictKey(message, "thread", "block"));
+    expect(await verdictKey(message, "thread", "block", Promise.resolve(client)))
+      .not.toBe(await verdictKey(message, "thread", "block"));
+    expect(await verdictKey(message, "thread", "block", Promise.reject(new Error("no hashing")))).toBeUndefined();
   });
 });

@@ -173,6 +173,8 @@ jobs:
         run: npx vitest run test/vercel.test.ts test/parallel-vercel.test.ts
       - name: Build all package exports
         run: npm run build
+      - name: Exercise outcome handler replies without inference
+        run: node test/ai-v3-contract/outcome-handlers.mjs
 
   vercel-ai-v4-contract:
     name: Vercel AI 7.0.166 v4 contract

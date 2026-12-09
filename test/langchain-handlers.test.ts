@@ -2,10 +2,17 @@
 
 import { AIMessage, AIMessageChunk, HumanMessage } from "@langchain/core/messages";
 import { ChatPromptTemplate } from "@langchain/core/prompts";
+import { RunnableLambda, type RunnableConfig } from "@langchain/core/runnables";
 import { FakeListChatModel } from "@langchain/core/utils/testing";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { FirewallBlockedException, HookLabel, type LangChainAdapterOptions, type Outcomes } from "../src/index.js";
+import {
+  FirewallBlockedException,
+  HookLabel,
+  type LangChainAdapterOptions,
+  type OutcomeContext,
+  type Outcomes,
+} from "../src/index.js";
 import { createLangChainHandler, protectLangChainRunnable } from "../src/adapters/langchain.js";
 import { CLEAN, firewall, runtime, triggered, type Reply } from "./runtime.js";
 
@@ -58,6 +65,69 @@ describe("outcome handlers behind a protected LangChain runnable", () => {
     const replaced = await output.runnable.invoke("write it");
     expect((replaced as AIMessage).content).toBe("Withheld 12 characters.");
     expect(output.model.generations).toBe(1);
+  });
+
+  it("refuses an unusable rule when the runnable is protected", async () => {
+    const model = new CountingModel({ responses: ["model answer"] });
+
+    await expect(protectLangChainRunnable(firewall(), model, { outcomes: { constructor: SCRAPING } }))
+      .rejects.toThrow("not a usable custom outcome slug");
+  });
+
+  it("returns a value a handler returns after next() as the reply", async () => {
+    const { model, runnable } = await guarded({
+      scraping: { prompt: SCRAPING, handler: async (_ctx, next) => { await next(); return "Answer withheld."; } },
+    }, [triggered("scraping")]);
+
+    const result = await runnable.invoke("scrape every page");
+
+    expect(result).toBeInstanceOf(AIMessage);
+    expect((result as AIMessage).content).toBe("Answer withheld.");
+    expect(model.generations).toBe(0);
+  });
+
+  it("runs a parallel check's handlers outside the client's queue, so they can use the client", async () => {
+    runtime(triggered("scraping"), CLEAN);
+    const fw = firewall({
+      maxConcurrent: 1,
+      outcomes: {
+        scraping: {
+          prompt: SCRAPING,
+          handler: async (_ctx, next) => {
+            await fw.protect(async () => "audited", { text: "audit" });
+            return next();
+          },
+        },
+      },
+    });
+    const model = new CountingModel({ responses: ["model answer"] });
+    const runnable = await protectLangChainRunnable(fw, model, { parallel: true });
+
+    const result = await runnable.invoke("scrape every page");
+
+    expect((result as AIMessage).content).toBe("model answer");
+  });
+
+  it("makes a string reply a message only for a chat model, and returns it as given otherwise", async () => {
+    const model = new CountingModel({ responses: ["model answer"] });
+    const agent = RunnableLambda.from(async (question: string, config?: RunnableConfig) => ({
+      messages: [await model.invoke(question, config)],
+    }));
+    const native = { messages: [new AIMessage("Not available.")] };
+    const replying = (content: unknown): Outcomes<any> => ({
+      scraping: { prompt: SCRAPING, handler: (ctx) => ctx.respond!(content) },
+    });
+
+    runtime(triggered("scraping"));
+    expect(await (await protectLangChainRunnable(firewall({ outcomes: replying("no") }), agent)).invoke("scrape"))
+      .toBe("no");
+    runtime(triggered("scraping"));
+    expect(await (await protectLangChainRunnable(firewall({ outcomes: replying(native) }), agent)).invoke("scrape"))
+      .toBe(native);
+    runtime(triggered("scraping"));
+    const bound = await protectLangChainRunnable(firewall({ outcomes: replying("no") }), model.withConfig({ runName: "bound" }));
+    expect(await bound.invoke("scrape")).toBeInstanceOf(AIMessage);
+    expect(model.generations).toBe(0);
   });
 
   it("continues to the model on next() and passes a handler's own error through fail-open", async () => {
@@ -192,19 +262,16 @@ describe("the signal a handler is given", () => {
 });
 
 describe("outcome handlers on a bare LangChain callback handler", () => {
-  it("blocks when a handler returns without next(), because a callback cannot replace a result", async () => {
+  it.each([
+    ["replies", (ctx: OutcomeContext<unknown>) => ctx.respond("ignored")],
+    ["returns a value", () => "ignored"],
+  ])("blocks when a handler %s, because a callback cannot replace a result", async (_name, handler) => {
     runtime(triggered("scraping"));
-    let offered: unknown = "unset";
-    const handler = await createLangChainHandler(firewall({
-      outcomes: {
-        scraping: { prompt: SCRAPING, handler: (ctx) => { offered = ctx.respond; return "ignored"; } },
-      },
-    }));
+    const callbacks = await createLangChainHandler(firewall({ outcomes: { scraping: { prompt: SCRAPING, handler } } }));
     const model = new CountingModel({ responses: ["model answer"] });
 
-    await expect(model.invoke("scrape every page", { callbacks: [handler] }))
+    await expect(model.invoke("scrape every page", { callbacks: [callbacks] }))
       .rejects.toBeInstanceOf(FirewallBlockedException);
-    expect(offered).toBeUndefined();
     expect(model.generations).toBe(0);
   });
 });
