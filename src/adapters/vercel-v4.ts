@@ -13,6 +13,7 @@ import { HookLabel } from "../hooks.js";
 import { validateMode } from "../modes.js";
 import { alongside, reportBackground } from "../pending.js";
 import type { BlockResult, MiddlewareOptions } from "../types.js";
+import { abortUpstream, linkUpstream } from "./upstream.js";
 
 export const DEFAULT_V4_MAX_BUFFERED_BYTES = 1_048_576;
 export const DEFAULT_V4_MAX_BUFFERED_PARTS = 10_000;
@@ -84,6 +85,10 @@ interface WrapStreamArgs<TResult extends V4StreamResult> {
 
 export interface FirewallMiddlewareV4 {
   readonly specificationVersion: "v4";
+  /** Gives the model call a signal the middleware aborts when a parallel input check fails. */
+  readonly transformParams: <TParams extends { readonly abortSignal?: AbortSignal }>(
+    args: { readonly params: TParams },
+  ) => Promise<TParams>;
   readonly wrapGenerate: <TResult extends VercelV4GenerateResult>(
     args: WrapGenerateArgs<TResult>,
   ) => Promise<TResult>;
@@ -402,13 +407,21 @@ export function createMiddlewareV4(
     discard?: (result: T) => void,
   ): Promise<T> => {
     if (!scanInput) return run();
-    if (parallel) return alongside(scanPrompt(params.prompt, params.abortSignal), run, discard);
+    if (parallel) {
+      return alongside(
+        scanPrompt(params.prompt, params.abortSignal), run, discard, (reason) => abortUpstream(params, reason),
+      );
+    }
     await scanPrompt(params.prompt, params.abortSignal);
     return run();
   };
 
   return {
     specificationVersion: "v4",
+
+    async transformParams({ params }) {
+      return linkUpstream(params);
+    },
 
     async wrapGenerate<TResult extends VercelV4GenerateResult>({
       params,

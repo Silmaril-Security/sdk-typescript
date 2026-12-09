@@ -7,6 +7,7 @@ import { HookLabel } from "../hooks.js";
 import { validateMode } from "../modes.js";
 import { alongside, reportBackground } from "../pending.js";
 import type { BlockResult, MiddlewareOptions } from "../types.js";
+import { abortUpstream, linkUpstream } from "./upstream.js";
 
 interface VercelContentPart {
   type?: string;
@@ -149,6 +150,10 @@ function findLastUserMessage(
 export interface FirewallMiddleware {
   readonly specificationVersion: "v3";
   readonly middlewareVersion: "v2";
+  /** Gives the model call a signal the middleware aborts when a parallel input check fails. */
+  transformParams: <TParams extends { readonly abortSignal?: AbortSignal }>(
+    args: { params: TParams },
+  ) => Promise<TParams>;
   wrapGenerate: <TResult extends VercelGenerateResult & Record<string, unknown>>(
     args: WrapGenerateArgs<TResult>,
   ) => Promise<TResult>;
@@ -289,15 +294,16 @@ export function createMiddleware(
   };
 
   const guarded = async <T>(
-    prompt: ReadonlyArray<VercelPromptMessage>,
+    params: { prompt?: ReadonlyArray<VercelPromptMessage> },
     run: () => PromiseLike<T>,
     discard?: (result: T) => void,
   ): Promise<T> => {
+    const prompt = params.prompt ?? [];
     if (!scanInput) {
       return run();
     }
     if (parallel) {
-      return alongside(scanPrompt(prompt), run, discard);
+      return alongside(scanPrompt(prompt), run, discard, (reason) => abortUpstream(params, reason));
     }
     await scanPrompt(prompt);
     return run();
@@ -307,11 +313,15 @@ export function createMiddleware(
     specificationVersion: "v3",
     middlewareVersion: "v2",
 
+    async transformParams({ params }) {
+      return linkUpstream(params);
+    },
+
     async wrapGenerate<TResult extends VercelGenerateResult & Record<string, unknown>>({
       params,
       doGenerate,
     }: WrapGenerateArgs<TResult>): Promise<TResult> {
-      const result = await guarded(params.prompt ?? [], doGenerate);
+      const result = await guarded(params, doGenerate);
       await scanGenerateResult(result);
       return result;
     },
@@ -320,7 +330,7 @@ export function createMiddleware(
       params,
       doStream,
     }: WrapStreamArgs<TResult>): Promise<TResult> {
-      const { stream, ...rest } = await guarded(params.prompt ?? [], doStream, (started) => {
+      const { stream, ...rest } = await guarded(params, doStream, (started) => {
         void started.stream.cancel().catch(() => undefined);
       });
       if (!scanOutput) {

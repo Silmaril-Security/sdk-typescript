@@ -189,17 +189,19 @@ export class PendingVerdicts {
   }
 }
 
-/** Run an operation beside its check and discard the result when the check fails. */
+/** Run an operation beside its check; when either fails, abort the operation and discard its result. */
 export async function alongside<T>(
   check: Promise<unknown>,
   run: () => PromiseLike<T>,
   discard: (result: T) => void = () => undefined,
+  abort: (reason: unknown) => void = () => undefined,
 ): Promise<T> {
   const running = Promise.resolve().then(run);
   try {
     const [result] = await Promise.all([running, check]);
     return result;
   } catch (error) {
+    abort(error);
     running.then(discard, () => undefined);
     throw error;
   }
