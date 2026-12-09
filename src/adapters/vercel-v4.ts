@@ -409,7 +409,10 @@ export function createMiddlewareV4(
     if (!scanInput) return run();
     if (parallel) {
       return alongside(
-        scanPrompt(params.prompt, params.abortSignal), run, discard, (reason) => abortUpstream(params, reason),
+        (join) => scanPrompt(params.prompt, params.abortSignal).then(join),
+        run,
+        discard,
+        (reason) => abortUpstream(params, reason),
       );
     }
     await scanPrompt(params.prompt, params.abortSignal);

@@ -39,6 +39,7 @@ import type {
   LangChainAdapterOptions,
   LangChainFirewallHandler,
   MiddlewareOptions,
+  OutcomeContext,
   Outcomes,
   ProtectOptions,
   ReviewLevel,
@@ -744,6 +745,15 @@ export class Firewall {
    */
   rules(hook: HookLabel | undefined, ...layers: readonly (Outcomes<any> | undefined)[]): Rules {
     return rulesFor(mergeOutcomes(this.outcomes, ...layers), hook);
+  }
+
+  /** @internal Enforce one adapter verdict: run the handlers of the outcomes it triggered, ending in `proceed`. */
+  enforce<TResult>(
+    event: Omit<OutcomeContext<TResult>, "outcome"> & { readonly outcomes?: Outcomes<any> | undefined },
+    proceed: () => Promise<TResult>,
+  ): Promise<TResult> {
+    const { outcomes, ...context } = event;
+    return runHandlers(this.rules(context.hook, outcomes), context, proceed);
   }
 
   /** @internal Identifies the custom outcomes of the client and these layers, for remembered verdicts. */

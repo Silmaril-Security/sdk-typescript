@@ -189,20 +189,36 @@ export class PendingVerdicts {
   }
 }
 
-/** Run an operation beside its check; when either fails, abort the operation and discard its result. */
+/**
+ * Run an operation beside the check that decides its result. `decide` resolves
+ * with the operation's result, by calling `join`, or with a replacement. When it
+ * replaces the result or either side fails, the operation is aborted and its
+ * result discarded.
+ */
 export async function alongside<T>(
-  check: Promise<unknown>,
+  decide: (join: () => Promise<T>) => Promise<T>,
   run: () => PromiseLike<T>,
   discard: (result: T) => void = () => undefined,
   abort: (reason: unknown) => void = () => undefined,
 ): Promise<T> {
   const running = Promise.resolve().then(run);
+  const failed = new Promise<never>((_resolve, reject) => running.catch(reject));
+  let joined = false;
+  const drop = (reason: unknown): void => {
+    abort(reason);
+    running.then(discard, () => undefined);
+  };
   try {
-    const [result] = await Promise.all([running, check]);
+    const result = await Promise.race([failed, decide(() => {
+      joined = true;
+      return running;
+    })]);
+    if (!joined) {
+      drop(new DOMException("An outcome handler replaced the result", "AbortError"));
+    }
     return result;
   } catch (error) {
-    abort(error);
-    running.then(discard, () => undefined);
+    drop(error);
     throw error;
   }
 }

@@ -4,20 +4,19 @@ import { HumanMessage } from "@langchain/core/messages";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
-  Firewall,
   FirewallBlockedException,
   FirewallMiddlewareError,
   HookLabel,
   OutcomesCompatibilityError,
   isOutcomesCompatibilityError,
-  type FirewallOptions,
   type OutcomeContext,
 } from "../src/index.js";
 import { createDeepAgentsMiddleware } from "../src/adapters/deepagents.js";
 import { createLangChainHandler } from "../src/adapters/langchain.js";
 import { createMiddlewareV4 } from "../src/adapters/vercel-v4.js";
 import { verdictKey } from "../src/verdicts.js";
-import { allowed, blocked, decisions, type WireDecision } from "./wire.js";
+import { CLEAN, firewall, runtime, triggered, verdict } from "./runtime.js";
+import { allowed, blocked, decisions } from "./wire.js";
 
 const SCRAPING = "Bulk harvesting of pricing pages.";
 const EXPORT = "Exporting bulk customer records.";
@@ -26,36 +25,6 @@ afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
-
-interface Reply {
-  readonly status?: number;
-  readonly body: unknown;
-}
-
-/** Answers each request with the next reply, repeating the last, and records the request bodies. */
-function runtime(...replies: readonly Reply[]): { url: string; body: Record<string, unknown> }[] {
-  const calls: { url: string; body: Record<string, unknown> }[] = [];
-  vi.stubGlobal("fetch", vi.fn(async (url: string | URL, init: RequestInit) => {
-    const reply = replies[Math.min(calls.length, replies.length - 1)]!;
-    calls.push({ url: String(url), body: JSON.parse(init.body as string) as Record<string, unknown> });
-    return new Response(JSON.stringify(reply.body), { status: reply.status ?? 200 });
-  }));
-  return calls;
-}
-
-function verdict(decision: WireDecision): Reply {
-  return { body: decisions(decision) };
-}
-
-function triggered(...outcomes: readonly string[]): Reply {
-  return verdict(blocked({ outcome: outcomes[0], outcomes }));
-}
-
-const CLEAN = verdict(allowed({ outcomes: null }));
-
-function firewall(options: Partial<FirewallOptions> = {}): Firewall {
-  return new Firewall({ apiKey: "sk-test", apiUrl: "https://firewall.example", ...options });
-}
 
 describe("custom outcomes on the wire", () => {
   it("sends client then call prompts as one flat map in declaration order", async () => {

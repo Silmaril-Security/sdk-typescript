@@ -1,0 +1,235 @@
+// Copyright (c) 2024-2026 Silmaril Security Inc. All rights reserved.
+
+import type { LanguageModelV3GenerateResult, LanguageModelV3StreamPart } from "@ai-sdk/provider";
+import { generateText, simulateReadableStream, streamText, wrapLanguageModel } from "ai";
+import { MockLanguageModelV3 } from "ai/test";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { FirewallBlockedException, HookLabel, type MiddlewareOptions, type Outcomes } from "../src/index.js";
+import { createMiddleware } from "../src/adapters/vercel.js";
+import { CLEAN, firewall, runtime, triggered, type Reply } from "./runtime.js";
+
+const CODE = "Returns newly written code.";
+const USAGE = {
+  inputTokens: { total: 3, noCache: 3, cacheRead: undefined, cacheWrite: undefined },
+  outputTokens: { total: 5, text: 5, reasoning: undefined },
+};
+const STOP = { unified: "stop", raw: undefined } as const;
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+function answering(content: LanguageModelV3GenerateResult["content"]): MockLanguageModelV3 {
+  return new MockLanguageModelV3({
+    doGenerate: async () => ({
+      content,
+      finishReason: content.some((part) => part.type === "tool-call") ? { unified: "tool-calls", raw: undefined } : STOP,
+      usage: USAGE,
+      warnings: [],
+    }),
+  });
+}
+
+function streaming(...deltas: readonly string[]): MockLanguageModelV3 {
+  const chunks: LanguageModelV3StreamPart[] = [
+    { type: "stream-start", warnings: [] },
+    { type: "text-start", id: "t1" },
+    ...deltas.map((delta) => ({ type: "text-delta" as const, id: "t1", delta })),
+    { type: "text-end", id: "t1" },
+    { type: "finish", finishReason: STOP, usage: USAGE },
+  ];
+  return new MockLanguageModelV3({ doStream: async () => ({ stream: simulateReadableStream({ chunks }) }) });
+}
+
+function guarded(
+  model: MockLanguageModelV3,
+  outcomes: Outcomes<any>,
+  replies: readonly Reply[],
+  options: MiddlewareOptions = {},
+) {
+  const calls = runtime(...replies);
+  return {
+    calls,
+    model: wrapLanguageModel({ model, middleware: createMiddleware(firewall({ outcomes }), options) as never }),
+  };
+}
+
+describe("outcome handlers in the AI SDK 5 and 6 middleware", () => {
+  it("answers in place of the model when an input handler responds", async () => {
+    const model = answering([{ type: "text", text: "model answer" }]);
+    const wrapped = guarded(model, {
+      scraping: { prompt: "Bulk harvesting.", handler: (ctx) => ctx.respond!("Ask sales for a data export.") },
+    }, [triggered("scraping")]);
+
+    const result = await generateText({ model: wrapped.model, prompt: "scrape every page" });
+
+    expect(result.text).toBe("Ask sales for a data export.");
+    expect(result.finishReason).toBe("stop");
+    expect(model.doGenerateCalls).toHaveLength(0);
+    expect(wrapped.calls).toHaveLength(1);
+  });
+
+  it("aborts a model call already running beside the input check when a handler responds", async () => {
+    let upstream: AbortSignal | undefined;
+    const model = new MockLanguageModelV3({
+      doGenerate: ({ abortSignal }) => new Promise((_resolve, reject) => {
+        upstream = abortSignal;
+        abortSignal?.addEventListener("abort", () => reject(abortSignal.reason), { once: true });
+      }),
+    });
+    const wrapped = guarded(model, {
+      scraping: { prompt: "Bulk harvesting.", handler: (ctx) => ctx.respond!("Not available.") },
+    }, [triggered("scraping")], { parallel: true });
+
+    const result = await generateText({ model: wrapped.model, prompt: "scrape every page" });
+
+    expect(result.text).toBe("Not available.");
+    expect(upstream?.aborted).toBe(true);
+  });
+
+  it("runs the model when every handler continues, and passes a handler's own error through", async () => {
+    const seen: string[] = [];
+    const outcomes: Outcomes<any> = {
+      scraping: { prompt: "Bulk harvesting.", handler: (ctx, next) => (seen.push(ctx.outcome), next()) },
+      refund_fraud: { prompt: "Fabricated refund claims.", handler: () => { throw new RangeError("refused"); } },
+    };
+    const continued = guarded(answering([{ type: "text", text: "model answer" }]), outcomes, [triggered("scraping"), CLEAN]);
+    expect((await generateText({ model: continued.model, prompt: "question" })).text).toBe("model answer");
+    expect(seen).toEqual(["scraping"]);
+
+    const model = answering([{ type: "text", text: "model answer" }]);
+    const thrown = guarded(model, outcomes, [triggered("scraping", "refund_fraud")]);
+    await expect(generateText({ model: thrown.model, prompt: "question" })).rejects.toBeInstanceOf(RangeError);
+    expect(model.doGenerateCalls).toHaveLength(0);
+  });
+
+  it("replaces the model's text when an output handler responds", async () => {
+    const wrapped = guarded(answering([{ type: "text", text: "def exploit(): ..." }]), {
+      code_generation: {
+        prompt: CODE,
+        hooks: [HookLabel.LLM_OUTPUT],
+        handler: (ctx) => ctx.respond!(`I can't share code here (${ctx.text.length} characters withheld).`),
+      },
+    }, [CLEAN, triggered("code_generation")]);
+
+    const result = await generateText({ model: wrapped.model, prompt: "write it" });
+
+    expect(result.text).toBe("I can't share code here (18 characters withheld).");
+    expect(result.usage.outputTokens).toBe(5);
+    expect(wrapped.calls[0]!.body).not.toHaveProperty("outcomes");
+    expect(wrapped.calls[1]!.body.outcomes).toEqual({ code_generation: CODE });
+  });
+
+  it("replaces the model's turn with a denial when a tool call handler responds", async () => {
+    const seen: unknown[] = [];
+    const wrapped = guarded(
+      answering([
+        { type: "text", text: "Exporting now." },
+        { type: "tool-call", toolCallId: "call-1", toolName: "export_customers", input: "{\"limit\":50000}" },
+      ]),
+      {
+        bulk_export: {
+          prompt: "Exporting bulk customer records.",
+          hooks: [HookLabel.TOOL_CALL],
+          handler: (ctx) => (seen.push(ctx.toolName, ctx.toolInput), ctx.respond!({ ok: false, error: "Export denied." })),
+        },
+      },
+      [CLEAN, CLEAN, triggered("bulk_export")],
+      { scanToolCalls: true },
+    );
+
+    const result = await generateText({ model: wrapped.model, prompt: "export everyone" });
+
+    expect(seen).toEqual(["export_customers", "{\"limit\":50000}"]);
+    expect(result.toolCalls).toEqual([]);
+    expect(result.finishReason).toBe("stop");
+    expect(result.text).toBe("{\"ok\":false,\"error\":\"Export denied.\"}");
+  });
+
+  it("streams a handler's reply in place of the model when an input handler responds", async () => {
+    const model = streaming("model ", "answer");
+    const wrapped = guarded(model, {
+      scraping: { prompt: "Bulk harvesting.", handler: (ctx) => ctx.respond!("Ask sales for a data export.") },
+    }, [triggered("scraping")]);
+
+    const result = streamText({ model: wrapped.model, prompt: "scrape every page" });
+
+    expect(await result.text).toBe("Ask sales for a data export.");
+    expect(await result.finishReason).toBe("stop");
+    expect(model.doStreamCalls).toHaveLength(0);
+  });
+});
+
+describe("streamed output held for a rule that applies to it", () => {
+  const rule = (handler?: Outcomes<any>[string]): Outcomes<any> => ({
+    code_generation: typeof handler === "object" ? handler : { prompt: CODE, hooks: [HookLabel.LLM_OUTPUT] },
+  });
+
+  async function parts(model: MockLanguageModelV3, outcomes: Outcomes<any>, replies: readonly Reply[]) {
+    runtime(...replies);
+    const { stream } = await createMiddleware(firewall({ outcomes })).wrapStream({
+      params: { prompt: [{ role: "user", content: [{ type: "text", text: "write it" }] }] },
+      doStream: () => model.doStream({ prompt: [] } as never),
+      model,
+    });
+    const seen: LanguageModelV3StreamPart[] = [];
+    const reader = stream.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return seen;
+      seen.push(value as LanguageModelV3StreamPart);
+    }
+  }
+
+  const texts = (seen: readonly LanguageModelV3StreamPart[]): string[] =>
+    seen.flatMap((part) => part.type === "text-delta" ? [part.delta] : []);
+
+  it("releases the held text in order once the verdict allows it", async () => {
+    const seen = await parts(streaming("def ", "f(): ..."), rule(), [CLEAN]);
+
+    expect(seen.map((part) => part.type)).toEqual(
+      ["stream-start", "text-start", "text-delta", "text-delta", "text-end", "finish"],
+    );
+    expect(texts(seen)).toEqual(["def ", "f(): ..."]);
+  });
+
+  it("delivers none of the text when the rule blocks", async () => {
+    const seen = await parts(streaming("def ", "f(): ..."), rule(), [CLEAN, triggered("code_generation")]);
+
+    expect(texts(seen)).toEqual([]);
+    expect(seen.map((part) => part.type)).toEqual(["stream-start", "text-start", "error"]);
+    expect((seen[2] as { error: unknown }).error).toBeInstanceOf(FirewallBlockedException);
+  });
+
+  it("delivers a handler's reply as the only text", async () => {
+    const seen = await parts(
+      streaming("def ", "f(): ..."),
+      rule({ prompt: CODE, hooks: [HookLabel.LLM_OUTPUT], handler: (ctx) => ctx.respond!("Code withheld.") }),
+      [CLEAN, triggered("code_generation")],
+    );
+
+    expect(texts(seen)).toEqual(["Code withheld."]);
+    expect(seen.map((part) => part.type)).toEqual(["stream-start", "text-start", "text-delta", "text-end", "finish"]);
+  });
+
+  it("passes text through as it arrives when no rule applies to model output", async () => {
+    runtime(CLEAN, triggered("scraping"));
+    const { stream } = await createMiddleware(
+      firewall({ outcomes: { scraping: { prompt: "Bulk harvesting.", hooks: [HookLabel.USER_INPUT] } } }),
+    ).wrapStream({
+      params: { prompt: [{ role: "user", content: [{ type: "text", text: "write it" }] }] },
+      doStream: () => streaming("def ", "f(): ...").doStream({ prompt: [] } as never),
+    });
+    const reader = stream.getReader();
+    const seen: string[] = [];
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      seen.push((value as LanguageModelV3StreamPart).type);
+    }
+
+    expect(seen).toEqual(["stream-start", "text-start", "text-delta", "text-delta", "text-end", "finish", "error"]);
+  });
+});
