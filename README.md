@@ -572,7 +572,10 @@ console.log(`classified ${results.length} items`);
 
 Batch requests preserve result order and can carry per-item hooks, tool names,
 metadata, and governance. Hook, tool-name, metadata, and governance arrays must
-match the number of texts. Each batch item preserves caller metadata, including
+match the number of texts. Use `null` in `hooks` to select the API's default
+hook for that item, or omit `hooks` to use the default for every item.
+
+Each batch item preserves caller metadata, including
 `metadata.conversationId`, and carries SDK metadata so the backend can apply
 tenant-owned thresholding. Current Cascade treats each input independently and
 neither reads nor updates conversation history. Giving items the same
@@ -1104,7 +1107,8 @@ or cancellation failures are surfaced unchanged.
 
 ## Development
 
-Run the full local check before opening a PR:
+Check the [development Node.js prerequisites](CONTRIBUTING.md#development),
+then run the full local check before opening a PR:
 
 ```sh
 npm install

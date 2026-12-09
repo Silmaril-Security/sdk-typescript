@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.7
+
+- Accept `null` in `classifyBatch()` hook arrays to select the API's default hook
+  for individual items.
+
 ## 1.0.6
 
 - Patch dependencies used by the TypeScript SDK development toolchain.
