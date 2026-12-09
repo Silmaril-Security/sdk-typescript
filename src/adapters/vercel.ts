@@ -9,7 +9,7 @@ import { alongside } from "../pending.js";
 import type { MiddlewareOptions } from "../types.js";
 import {
   createEnforcer,
-  estimatedPartSize,
+  encodedLength,
   replyEnding,
   replyStream,
   replyText,
@@ -68,8 +68,26 @@ interface StreamPart {
   delta?: string;
 }
 
-const MAX_HELD_OUTPUT_BYTES = 1_048_576;
-const MAX_HELD_OUTPUT_PARTS = 10_000;
+const MAX_HELD_OUTPUT_BYTES = 8 * 1_048_576;
+const HELD_PART_OVERHEAD_BYTES = 64;
+const UNSERIALIZABLE_PART_BYTES = 1024;
+
+/** The bytes a held stream part is counted as: its JSON, binary data by length, and a fixed overhead. */
+function heldPartSize(part: unknown): number {
+  let binary = 0;
+  try {
+    const serialized = JSON.stringify(part, (_key, value: unknown) => {
+      if (ArrayBuffer.isView(value)) {
+        binary += value.byteLength;
+        return undefined;
+      }
+      return typeof value === "bigint" ? value.toString() : value;
+    });
+    return HELD_PART_OVERHEAD_BYTES + binary + (serialized === undefined ? 0 : encodedLength(serialized));
+  } catch {
+    return UNSERIALIZABLE_PART_BYTES;
+  }
+}
 
 function stringifyToolValue(value: unknown): string {
   if (value === null || value === undefined) {
@@ -366,10 +384,10 @@ export function createMiddleware(
               controller.enqueue(chunk);
               return;
             }
-            heldBytes += estimatedPartSize(chunk, MAX_HELD_OUTPUT_BYTES);
-            if (heldBytes > MAX_HELD_OUTPUT_BYTES || held.length >= MAX_HELD_OUTPUT_PARTS) {
+            heldBytes += heldPartSize(chunk);
+            if (heldBytes > MAX_HELD_OUTPUT_BYTES) {
               throw new Error(
-                `Firewall: stream parts held for the output verdict exceeded ${MAX_HELD_OUTPUT_BYTES} bytes or ${MAX_HELD_OUTPUT_PARTS} parts`,
+                `Firewall: stream parts held for the output verdict exceeded ${MAX_HELD_OUTPUT_BYTES} bytes`,
               );
             }
             held.push(chunk);

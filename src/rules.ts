@@ -60,10 +60,16 @@ export function wireOutcomes(rules: Rules): Record<string, string> | undefined {
   return prompts.length === 0 ? undefined : Object.fromEntries(prompts) as Record<string, string>;
 }
 
-/** Identifies the custom outcomes a verdict was reached under; undefined when there were none. */
+/**
+ * Identifies the rules a verdict was enforced under, by prompt and by whether a
+ * handler decides it; undefined when there were none.
+ */
 export async function outcomesHash(rules: Rules): Promise<string | undefined> {
-  const prompts = wireOutcomes(rules);
-  return prompts === undefined ? undefined : digest(JSON.stringify(Object.entries(prompts)));
+  return rules.size === 0
+    ? undefined
+    : digest(JSON.stringify(
+      [...rules].map(([slug, rule]) => [slug, rule.prompt ?? null, rule.handler !== undefined]),
+    ));
 }
 
 /** Every outcome a verdict triggered. A 2.0.0 runtime reports only the primary one. */

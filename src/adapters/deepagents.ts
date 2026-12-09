@@ -438,7 +438,7 @@ export function createDeepAgentsMiddleware(firewall: Firewall, options: DeepAgen
     };
     if (background) {
       const observed = firewall.observe(text, request).then(async (result) => {
-        if (result !== undefined) await decide(result, text, hook, request);
+        if (result !== undefined) await decide(result, text, hook, request, toolInput, config.signal);
         return result !== undefined;
       });
       return async () => ({ enforce: false, mode: effectiveMode, observed });

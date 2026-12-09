@@ -428,6 +428,10 @@ describe("custom outcomes through the framework adapters", () => {
     expect(reworded).not.toBe(client);
     expect(await firewall().outcomesHash(HookLabel.TOOL_CALL, onToolCalls)).toBe(client);
     expect(await firewall().outcomesHash(input, onToolCalls)).toBeUndefined();
+    expect(await firewall().outcomesHash(input, { scraping: { prompt: SCRAPING, handler: (ctx) => ctx.block() } }))
+      .not.toBe(client);
+    expect(await firewall().outcomesHash(input, { secret_exposure: { handler: (ctx) => ctx.block() } }))
+      .toMatch(/^[0-9a-f]{64}$/);
     expect(await verdictKey(message, "thread", "block", none)).toBe(await verdictKey(message, "thread", "block"));
     expect(await verdictKey(message, "thread", "block", client)).not.toBe(await verdictKey(message, "thread", "block"));
   });

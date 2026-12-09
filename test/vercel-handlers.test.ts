@@ -277,7 +277,7 @@ describe("streamed output held for a rule that applies to it", () => {
       { type: "text-start", id: "t1" },
       { type: "text-delta", id: "t1", delta: "x" },
       { type: "reasoning-start", id: "r1" },
-      { type: "reasoning-delta", id: "r1", delta: "y".repeat(1_100_000) },
+      { type: "reasoning-delta", id: "r1", delta: "y".repeat(9_000_000) },
     ];
     const { stream } = await createMiddleware(firewall({ outcomes: rule() })).wrapStream({
       params: { prompt: [{ role: "user", content: [{ type: "text", text: "write it" }] }] },
@@ -290,7 +290,29 @@ describe("streamed output held for a rule that applies to it", () => {
       }
     };
 
-    await expect(read()).rejects.toThrow(/held for the output verdict exceeded 1048576 bytes/);
+    await expect(read()).rejects.toThrow(/held for the output verdict exceeded 8388608 bytes/);
+  });
+
+  it("holds a long answer streamed one token at a time", async () => {
+    const tokens = Array.from({ length: 30_000 }, (_unused, index) => `t${index} `);
+    const chunks: LanguageModelV3StreamPart[] = [
+      { type: "text-start", id: "t1" },
+      ...tokens.map((delta) => ({ type: "text-delta" as const, id: "t1", delta })),
+      { type: "text-end", id: "t1" },
+    ];
+    const model = new MockLanguageModelV3({
+      doStream: async () => ({
+        stream: new ReadableStream<LanguageModelV3StreamPart>({
+          start(controller): void {
+            chunks.forEach((chunk) => controller.enqueue(chunk));
+            controller.close();
+          },
+        }),
+      }),
+    });
+    const seen = await parts(model, rule(), [CLEAN]);
+
+    expect(texts(seen).join("")).toBe(tokens.join(""));
   });
 
   it("passes text through as it arrives when no rule applies to model output", async () => {

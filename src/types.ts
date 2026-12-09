@@ -72,9 +72,10 @@ export interface OutcomeContext<TResult = unknown> {
   readonly toolInput?: unknown;
   readonly metadata?: ClassificationMetadata;
   /**
-   * Aborts when the protected call is cancelled or another handler ends it. In
-   * the LangChain.js and Deep Agents adapters it is the framework call's own
-   * signal, and never aborts when that call has none.
+   * Aborts when the protected call is cancelled or another handler ends it. A
+   * protected LangChain.js runnable and the Deep Agents middleware pass the
+   * framework call's own signal. A bare LangChain.js callback handler cannot
+   * read it, so its signal never aborts.
    */
   readonly signal: AbortSignal;
   /** Throws the `FirewallBlockedException` a rule without a handler throws. */
