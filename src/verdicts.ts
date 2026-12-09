@@ -39,15 +39,22 @@ export async function digest(text: string): Promise<string> {
   return Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
-/** Identify a message's verdict by thread, message ID, content digest and local mode. */
+/** Identify a message's verdict by thread, message ID, content digest, local mode and the custom outcomes it was reached under. */
 export async function verdictKey(
   message: KeyedMessage,
   threadId: string | undefined,
   mode: FirewallMode | undefined,
+  outcomesHash?: string,
 ): Promise<string | undefined> {
   if (!threadId || !message.id) return undefined;
   try {
-    return JSON.stringify([threadId, message.id, await digest(JSON.stringify([message.content, message.additional_kwargs])), mode]);
+    return JSON.stringify([
+      threadId,
+      message.id,
+      await digest(JSON.stringify([message.content, message.additional_kwargs])),
+      mode,
+      ...(outcomesHash === undefined ? [] : [outcomesHash]),
+    ]);
   } catch {
     // Unserializable messages or unavailable hashing always receive a fresh check.
     return undefined;

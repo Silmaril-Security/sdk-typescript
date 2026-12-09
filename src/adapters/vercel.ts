@@ -170,6 +170,7 @@ export function createMiddleware(
       : options.shadowMode ? "shadow" : "block"
   );
   const background = (requestedMode === "shadow" || requestedMode === "warn") && options.failOpen !== false;
+  firewall.rules(undefined, options.outcomes);
 
   const classifyOrBlock = async (
     text: string,
@@ -184,6 +185,7 @@ export function createMiddleware(
       hook,
       ...(toolName !== undefined ? { toolName } : {}),
       ...(requestedMode !== undefined ? { mode: requestedMode } : {}),
+      ...(options.outcomes !== undefined ? { outcomes: options.outcomes } : {}),
     };
     if (background) {
       void firewall.observe(text, request).then((result) => {

@@ -188,6 +188,8 @@ export interface LangChainAdapterOptions {
   onClassify?: (event: ClassifyEvent) => void;
   /** Run input and tool-result checks beside the model call and join them before output is used. */
   parallel?: boolean;
+  /** Outcomes for every check this adapter makes, added to the client's. */
+  outcomes?: Outcomes<any>;
 }
 
 export interface LangChainFirewallHandler {
@@ -229,4 +231,6 @@ export interface MiddlewareOptions {
   parallel?: boolean;
   /** Shadow and Warn classify in the background unless this is false, which keeps them inline so classification errors reach the caller. */
   failOpen?: boolean;
+  /** Outcomes for every check this adapter makes, added to the client's. */
+  outcomes?: Outcomes<any>;
 }

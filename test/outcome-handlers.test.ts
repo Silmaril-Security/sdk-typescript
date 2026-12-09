@@ -1,5 +1,6 @@
 // Copyright (c) 2024-2026 Silmaril Security Inc. All rights reserved.
 
+import { HumanMessage } from "@langchain/core/messages";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -12,6 +13,10 @@ import {
   type FirewallOptions,
   type OutcomeContext,
 } from "../src/index.js";
+import { createDeepAgentsMiddleware } from "../src/adapters/deepagents.js";
+import { createLangChainHandler } from "../src/adapters/langchain.js";
+import { createMiddlewareV4 } from "../src/adapters/vercel-v4.js";
+import { verdictKey } from "../src/verdicts.js";
 import { allowed, blocked, decisions, type WireDecision } from "./wire.js";
 
 const SCRAPING = "Bulk harvesting of pricing pages.";
@@ -349,5 +354,79 @@ describe("outcome handlers in protect()", () => {
     const fw = firewall({ outcomes: { scraping: SCRAPING } });
 
     await expect(fw.protect(async () => { throw new Error("model down"); }, INPUT)).rejects.toThrow("model down");
+  });
+});
+
+describe("custom outcomes through the framework adapters", () => {
+  const UNEVALUATED = { body: decisions(allowed()) };
+  const PROMPT = [{ role: "user", content: "hello" }];
+
+  it("sends adapter outcomes after the client's from both Vercel adapters", async () => {
+    const calls = runtime(CLEAN);
+    const fw = firewall({ outcomes: { scraping: SCRAPING } });
+    const outcomes = { bulk_export: EXPORT };
+
+    await fw.asMiddleware({ outcomes, scanOutput: false }).wrapGenerate({
+      params: { prompt: PROMPT },
+      doGenerate: async () => ({ text: "answer" }),
+    });
+    await createMiddlewareV4(fw, { outcomes, scanOutput: false }).wrapGenerate({
+      params: { prompt: PROMPT },
+      doGenerate: async () => ({ content: [] }),
+    });
+
+    expect(calls.map((call) => Object.keys(call.body.outcomes as object))).toEqual([
+      ["scraping", "bulk_export"],
+      ["scraping", "bulk_export"],
+    ]);
+  });
+
+  it("refuses an unusable adapter outcome when the adapter is created", async () => {
+    const outcomes = { constructor: SCRAPING };
+
+    expect(() => firewall().asMiddleware({ outcomes })).toThrow("not a usable custom outcome slug");
+    expect(() => createMiddlewareV4(firewall(), { outcomes })).toThrow("not a usable custom outcome slug");
+    expect(() => createDeepAgentsMiddleware(firewall(), { outcomes })).toThrow("not a usable custom outcome slug");
+    await expect(createLangChainHandler(firewall(), { outcomes })).rejects.toThrow("not a usable custom outcome slug");
+  });
+
+  it("does not fail open in LangChain when the outcomes were not evaluated", async () => {
+    runtime(UNEVALUATED);
+    const logger = vi.fn();
+    const handler = await createLangChainHandler(firewall(), { outcomes: { scraping: SCRAPING }, logger });
+
+    await expect(handler.handleLLMStart?.({} as never, ["hello"], "run-1"))
+      .rejects.toBeInstanceOf(OutcomesCompatibilityError);
+    expect(logger).not.toHaveBeenCalled();
+  });
+
+  it("does not fail open in Deep Agents when the outcomes were not evaluated", async () => {
+    runtime(UNEVALUATED);
+    const middleware = createDeepAgentsMiddleware(firewall(), { outcomes: { scraping: SCRAPING } });
+    const request = {
+      messages: [new HumanMessage("hello")],
+      state: { messages: [new HumanMessage("hello")] },
+      runtime: {},
+    };
+    const model = vi.fn();
+
+    await expect(middleware.wrapModelCall!(request as never, model as never))
+      .rejects.toBeInstanceOf(OutcomesCompatibilityError);
+    expect(model).not.toHaveBeenCalled();
+  });
+
+  it("keys a remembered verdict by the custom outcomes it was reached under", async () => {
+    const message = { id: "m-1", content: "hello" };
+    const none = await firewall().outcomesHash();
+    const client = await firewall({ outcomes: { scraping: SCRAPING } }).outcomesHash();
+    const reworded = await firewall({ outcomes: { scraping: "Any page harvesting." } }).outcomesHash();
+    const hooked = await firewall().outcomesHash({ scraping: { prompt: SCRAPING, hooks: [HookLabel.TOOL_CALL] } });
+
+    expect(none).toBeUndefined();
+    expect(client).toMatch(/^[0-9a-f]{64}$/);
+    expect(hooked).toBe(client);
+    expect(reworded).not.toBe(client);
+    expect(await verdictKey(message, "thread", "block", none)).toBe(await verdictKey(message, "thread", "block"));
+    expect(await verdictKey(message, "thread", "block", client)).not.toBe(await verdictKey(message, "thread", "block"));
   });
 });

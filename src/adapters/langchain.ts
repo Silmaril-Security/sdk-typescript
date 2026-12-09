@@ -9,6 +9,7 @@ import type { BaseCallbackHandler } from "@langchain/core/callbacks/base";
 import type { Firewall } from "../firewall.js";
 import {
   FirewallBlockedException,
+  isOutcomesCompatibilityError,
   isReviewCompatibilityError,
 } from "../exceptions.js";
 import {
@@ -153,6 +154,7 @@ async function buildLangChainHandler(
 
   const parallel = options.parallel ?? false;
   const background = (requestedMode === "shadow" || requestedMode === "warn") && failOpen;
+  const outcomesKey = firewall.outcomesHash(options.outcomes);
 
   const report = (
     result: BlockResult,
@@ -196,7 +198,7 @@ async function buildLangChainHandler(
     try {
       result = await firewall.classify(text, request);
     } catch (err) {
-      if (isReviewCompatibilityError(err)) {
+      if (isReviewCompatibilityError(err) || isOutcomesCompatibilityError(err)) {
         throw err;
       }
       if (!failOpen) {
@@ -243,6 +245,7 @@ async function buildLangChainHandler(
       },
       ...(requestedMode !== undefined ? { mode: requestedMode } : {}),
       ...(toolName !== undefined ? { toolName } : {}),
+      ...(options.outcomes !== undefined ? { outcomes: options.outcomes } : {}),
     };
     const conversation = conversationId(request.metadata);
     const check = async (): Promise<void> => {
@@ -386,7 +389,7 @@ async function buildLangChainHandler(
       if (enabledHooks.has(FirewallHook.CHAT_MODEL_START)) {
         const lastUser = findLastUserMessage(batches.flat());
         const text = lastUser ? extractMessageText(lastUser.content).trim() : "";
-        const key = lastUser === undefined ? undefined : await verdictKey(lastUser, threads.get(runId), requestedMode);
+        const key = lastUser === undefined ? undefined : await verdictKey(lastUser, threads.get(runId), requestedMode, await outcomesKey);
         if (text && firewall.verdicts.get(key) !== false) {
           await classify(text, FIREWALL_HOOK_TO_LABEL[FirewallHook.CHAT_MODEL_START], runId, undefined, () => {
             if (key !== undefined) firewall.verdicts.set(key, false);

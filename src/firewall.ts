@@ -21,7 +21,7 @@ import {
   retryBudget,
   validateLimit,
 } from "./pending.js";
-import { mergeOutcomes, rulesFor, runHandlers, wireOutcomes, type Rules } from "./rules.js";
+import { mergeOutcomes, outcomesHash, rulesFor, runHandlers, wireOutcomes, type Rules } from "./rules.js";
 import { sanitizeText } from "./sanitization.js";
 import { Remembered } from "./verdicts.js";
 import { isPythonNonblankString } from "./validation.js";
@@ -744,6 +744,11 @@ export class Firewall {
    */
   rules(hook: HookLabel | undefined, ...layers: readonly (Outcomes<any> | undefined)[]): Rules {
     return rulesFor(mergeOutcomes(this.outcomes, ...layers), hook);
+  }
+
+  /** @internal Identifies the custom outcomes of the client and these layers, for remembered verdicts. */
+  outcomesHash(...layers: readonly (Outcomes<any> | undefined)[]): Promise<string | undefined> {
+    return outcomesHash(mergeOutcomes(this.outcomes, ...layers));
   }
 
   /**

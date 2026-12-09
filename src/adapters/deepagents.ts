@@ -17,11 +17,11 @@ import {
 import { createAgent, createMiddleware, type CreateAgentParams } from "langchain";
 
 import type { Firewall } from "../firewall.js";
-import { isReviewCompatibilityError } from "../exceptions.js";
+import { isOutcomesCompatibilityError, isReviewCompatibilityError } from "../exceptions.js";
 import { HookLabel } from "../hooks.js";
 import { validateMode } from "../modes.js";
 import { conversationId as conversationOf } from "../pending.js";
-import type { BlockResult, ClassifyEvent, ClassifyOptions, FirewallMode } from "../types.js";
+import type { BlockResult, ClassifyEvent, ClassifyOptions, FirewallMode, Outcomes } from "../types.js";
 
 import { nativeThreadId, rejectConversationOptions } from "./thread-identity.js";
 import { Remembered, digest, verdictKey } from "../verdicts.js";
@@ -235,6 +235,8 @@ export interface DeepAgentsMiddlewareOptions {
   onClassify?: (event: ClassifyEvent) => void;
   /** Classify user input and tool results while the next model call runs. Tool calls and model output still wait for their verdict. */
   parallel?: boolean;
+  /** Outcomes for every check this middleware makes, added to the client's. */
+  outcomes?: Outcomes<any>;
 }
 
 function textOf(message: { content: unknown }): string {
@@ -350,6 +352,7 @@ export function createDeepAgentsMiddleware(firewall: Firewall, options: DeepAgen
   const toolResultChecks = new Remembered<Promise<Decision>>();
   const parallel = options.parallel ?? false;
   const background = (effectiveMode === "shadow" || effectiveMode === "warn") && options.failOpen !== false;
+  const outcomesKey = firewall.outcomesHash(options.outcomes);
   const queued = parallel && !background;
 
   const decide = (result: BlockResult, text: string, hook: HookLabel, toolName?: string): Decision => {
@@ -372,6 +375,7 @@ export function createDeepAgentsMiddleware(firewall: Firewall, options: DeepAgen
       hook,
       ...(toolName === undefined ? {} : { toolName }),
       ...(effectiveMode === undefined ? {} : { mode: effectiveMode }),
+      ...(options.outcomes === undefined ? {} : { outcomes: options.outcomes }),
       metadata: { ...(conversationId === undefined ? {} : { conversationId }), ...remoteLineage(ensureConfig()) },
     };
     if (background) {
@@ -385,7 +389,7 @@ export function createDeepAgentsMiddleware(firewall: Firewall, options: DeepAgen
       try {
         return decide(await firewall.classify(text, request), text, hook, toolName);
       } catch (error) {
-        if (isReviewCompatibilityError(error)) throw error;
+        if (isReviewCompatibilityError(error) || isOutcomesCompatibilityError(error)) throw error;
         if (options.failOpen === false) throw error;
         return { enforce: false, mode: effectiveMode };
       }
@@ -431,7 +435,7 @@ export function createDeepAgentsMiddleware(firewall: Firewall, options: DeepAgen
       const notifications: Array<{ index: number; key: string | undefined; decision: Promise<Decision> }> = [];
       for (const [index, message] of request.messages.entries()) {
         if (!remoteNotification(message)) continue;
-        const key = await verdictKey(message, conversationId, effectiveMode);
+        const key = await verdictKey(message, conversationId, effectiveMode, await outcomesKey);
         const cached = firewall.verdicts.get(key);
         if (cached !== undefined) {
           if (cached) messages[index] = new HumanMessage({ content: SAFE_TOOL_MESSAGE, ...(message.id === undefined ? {} : { id: message.id }) });
@@ -447,7 +451,7 @@ export function createDeepAgentsMiddleware(firewall: Firewall, options: DeepAgen
       const blockedCount = history.slice(lastUserIndex + 1).filter(isBlockedToolMessage).length;
       const latestUserIndex = lastIndexWhere(request.messages, (message) => HumanMessage.isInstance(message) && !remoteNotification(message));
       const latestUser = latestUserIndex < 0 ? undefined : request.messages[latestUserIndex]!;
-      const inputKey = latestUser === undefined ? undefined : await verdictKey(latestUser, conversationId, effectiveMode);
+      const inputKey = latestUser === undefined ? undefined : await verdictKey(latestUser, conversationId, effectiveMode, await outcomesKey);
       const checksInput = latestUser !== undefined
         && (blockedCount >= maxBlockedAttempts || firewall.verdicts.get(inputKey) !== false);
       // The blocked-attempt cap needs the verdict first, so the race stops once it is reached.

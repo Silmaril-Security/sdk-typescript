@@ -48,16 +48,16 @@ interface V4PromptMessage {
   readonly content: string | ReadonlyArray<V4ContentPart>;
 }
 
-interface V4CallOptions {
+export interface VercelV4CallOptions {
   readonly prompt: ReadonlyArray<V4PromptMessage>;
   readonly abortSignal?: AbortSignal;
 }
 
-interface V4GenerateResult {
+export interface VercelV4GenerateResult {
   readonly content: ReadonlyArray<V4ContentPart>;
 }
 
-interface V4StreamPart {
+export interface VercelV4StreamPart {
   readonly type: string;
   readonly id?: string;
   readonly delta?: string;
@@ -69,22 +69,22 @@ interface V4StreamPart {
 }
 
 interface V4StreamResult {
-  readonly stream: ReadableStream<V4StreamPart>;
+  readonly stream: ReadableStream<VercelV4StreamPart>;
 }
 
-interface WrapGenerateArgs<TResult extends V4GenerateResult> {
-  readonly params: V4CallOptions;
+interface WrapGenerateArgs<TResult extends VercelV4GenerateResult> {
+  readonly params: VercelV4CallOptions;
   readonly doGenerate: () => PromiseLike<TResult>;
 }
 
 interface WrapStreamArgs<TResult extends V4StreamResult> {
-  readonly params: V4CallOptions;
+  readonly params: VercelV4CallOptions;
   readonly doStream: () => PromiseLike<TResult>;
 }
 
 export interface FirewallMiddlewareV4 {
   readonly specificationVersion: "v4";
-  readonly wrapGenerate: <TResult extends V4GenerateResult>(
+  readonly wrapGenerate: <TResult extends VercelV4GenerateResult>(
     args: WrapGenerateArgs<TResult>,
   ) => Promise<TResult>;
   readonly wrapStream: <TResult extends V4StreamResult>(
@@ -98,10 +98,10 @@ interface StepContext {
 }
 
 interface QueueEntry {
-  readonly part: V4StreamPart;
+  readonly part: VercelV4StreamPart;
   readonly size: number;
   status: "pending" | "approved" | "dropped";
-  replacement?: V4StreamPart;
+  replacement?: VercelV4StreamPart;
 }
 
 interface StreamSegment {
@@ -232,7 +232,7 @@ function finalInputBytes(segment: ToolStreamSegment): string {
   return segment.inputEncoding === "text" ? JSON.stringify(input) : input;
 }
 
-function estimatedPartSize(part: V4StreamPart, maximum: number): number {
+function estimatedPartSize(part: VercelV4StreamPart, maximum: number): number {
   try {
     const serialized = JSON.stringify(part);
     if (serialized === undefined) return 64;
@@ -264,6 +264,7 @@ export function createMiddlewareV4(
   );
   const possibleBlock = requestedMode === undefined || requestedMode === "block";
   const background = !possibleBlock && options.failOpen !== false;
+  firewall.rules(undefined, options.outcomes);
   const maxBufferedBytes = validatePositiveLimit(
     options.maxBufferedBytes,
     DEFAULT_V4_MAX_BUFFERED_BYTES,
@@ -286,6 +287,7 @@ export function createMiddlewareV4(
       hook,
       ...(context.toolName === undefined ? {} : { toolName: context.toolName }),
       ...(requestedMode === undefined ? {} : { mode: requestedMode }),
+      ...(options.outcomes === undefined ? {} : { outcomes: options.outcomes }),
     };
     if (background) {
       void firewall.observe(text, request).then((result) => {
@@ -360,7 +362,7 @@ export function createMiddlewareV4(
   };
 
   const scanGenerateResult = async (
-    result: V4GenerateResult,
+    result: VercelV4GenerateResult,
     signal?: AbortSignal,
   ): Promise<void> => {
     let text = "";
@@ -395,7 +397,7 @@ export function createMiddlewareV4(
   };
 
   const guarded = async <T>(
-    params: V4CallOptions,
+    params: VercelV4CallOptions,
     run: () => PromiseLike<T>,
     discard?: (result: T) => void,
   ): Promise<T> => {
@@ -408,7 +410,7 @@ export function createMiddlewareV4(
   return {
     specificationVersion: "v4",
 
-    async wrapGenerate<TResult extends V4GenerateResult>({
+    async wrapGenerate<TResult extends VercelV4GenerateResult>({
       params,
       doGenerate,
     }: WrapGenerateArgs<TResult>): Promise<TResult> {
@@ -453,7 +455,7 @@ export function createMiddlewareV4(
       };
 
       const hold = (
-        part: V4StreamPart,
+        part: VercelV4StreamPart,
         status: QueueEntry["status"],
       ): QueueEntry => {
         const size = estimatedPartSize(part, maxBufferedBytes);
@@ -470,9 +472,9 @@ export function createMiddlewareV4(
       };
 
       const emitOrHold = (
-        part: V4StreamPart,
+        part: VercelV4StreamPart,
         pending: boolean,
-        controller: TransformStreamDefaultController<V4StreamPart>,
+        controller: TransformStreamDefaultController<VercelV4StreamPart>,
       ): QueueEntry | undefined => {
         if (!possibleBlock) {
           controller.enqueue(part);
@@ -482,7 +484,7 @@ export function createMiddlewareV4(
       };
 
       const drain = (
-        controller: TransformStreamDefaultController<V4StreamPart>,
+        controller: TransformStreamDefaultController<VercelV4StreamPart>,
       ): void => {
         try {
           while (queueHead < queue.length) {
@@ -592,7 +594,7 @@ export function createMiddlewareV4(
       };
 
       const transformed = result.stream.pipeThrough(
-        new TransformStream<V4StreamPart, V4StreamPart>({
+        new TransformStream<VercelV4StreamPart, VercelV4StreamPart>({
           async transform(part, controller): Promise<void> {
             params.abortSignal?.throwIfAborted();
 
