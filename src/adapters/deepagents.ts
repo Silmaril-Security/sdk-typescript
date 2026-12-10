@@ -17,7 +17,12 @@ import {
 import { createAgent, createMiddleware, type CreateAgentParams } from "langchain";
 
 import type { Firewall } from "../firewall.js";
-import { FirewallBlockedException, isOutcomesCompatibilityError, isReviewCompatibilityError } from "../exceptions.js";
+import {
+  FirewallBlockedException,
+  FirewallMiddlewareError,
+  isOutcomesCompatibilityError,
+  isReviewCompatibilityError,
+} from "../exceptions.js";
 import { replyText } from "./enforce.js";
 import { HookLabel } from "../hooks.js";
 import { validateMode } from "../modes.js";
@@ -247,6 +252,9 @@ function textOf(message: { content: unknown }): string {
 
 /** The text of a handler's reply where a different message type is needed: a message's own text, anything else as written. */
 function replyContent(reply: unknown): string {
+  if (reply instanceof Command) {
+    throw new FirewallMiddlewareError("a Command can be returned only as a Deep Agents model turn");
+  }
   return isBaseMessage(reply) ? textOf(reply) : replyText(reply);
 }
 

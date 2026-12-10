@@ -953,7 +953,7 @@ export class Firewall {
     options: ClassifyBatchOptions = {},
   ): Promise<BlockResult[]> {
     options.signal?.throwIfAborted();
-    if (wireOutcomes(mergeOutcomes(this.outcomes)) !== undefined) {
+    if ((options.hooks ?? [undefined]).some((hook) => wireOutcomes(this.rules(hook ?? undefined)) !== undefined)) {
       throw new OutcomesCompatibilityError("classifyBatch() cannot send custom outcomes; send one classify() per input");
     }
     if (texts.length === 0) {

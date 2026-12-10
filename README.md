@@ -405,6 +405,16 @@ Once the verdict has arrived, a failure of the protected call reaches the
 handlers through `next()`, which rejects with it, so a handler can catch it. A
 handler that does not call `next()` is not affected by it.
 
+A LangChain.js `withFallbacks()` chain catches every error, including a
+Firewall block or reply, and tries the next runnable. Each attempt is checked
+in turn, so the decision holds unless a later check fails open; use
+`failOpen: false` where a block must be final.
+
+`ctx.toolInput` is set by the adapters that see a tool call: the Vercel AI SDK
+middleware, the Deep Agents middleware and the LangChain.js handler, which
+passes a tool's JSON arguments as an object. `protect()` leaves it undefined;
+the operation's arguments are already in your scope there.
+
 Handlers do not run in Warn or Shadow mode, and `classify()` never runs them. A
 governance block, or a model block that names no outcome, ends the call before
 any handler runs.
@@ -414,8 +424,8 @@ What `ctx.respond(content)` becomes:
 | Surface | Reply |
 | --- | --- |
 | Vercel AI SDK middleware | A text result or text stream in place of the model call or of the model's turn. A reply to generated output replaces the turn: its text becomes the reply, its tool calls are dropped and it finishes with `stop`. In a stream this applies to every part not yet released; parts released before the reply stay. Content that is not a string is sent as JSON. |
-| `protectLangChainRunnable` | The result of `invoke()`: an `AIMessage` for a string when the protected runnable is a chat model, or the value as given. `stream()` and a piped stream yield it as the only chunk when nothing has been delivered yet. Where a reply cannot be returned, such as `batch()` or output that already streamed, the call ends with `FirewallBlockedException`. Inside a LangGraph `ToolNode`, which turns tool errors into messages, a reply or block from a tool check reaches the model as an error message instead; use the Deep Agents middleware to reply for an agent's tools. |
-| Deep Agents middleware | The model's turn (`AIMessage`) or the tool's `ToolMessage`. A `ToolMessage` you return is bound to the tool call and message it replaces. It does not count toward `maxBlockedAttempts`. |
+| `protectLangChainRunnable` | The result of `invoke()`: an `AIMessage` for a string when the protected runnable is a chat model (looked for through bindings and `withFallbacks()`), the tool's `ToolMessage` for a tool invoked with a tool call (a message reply gives its content; a LangGraph `Command` cannot answer a tool call and throws `FirewallMiddlewareError`), or the value as given. `stream()` and a piped stream yield it as the only chunk when nothing has been delivered yet. Where a reply cannot be returned, such as `batch()` or output that already streamed, the call ends with `FirewallBlockedException`. Inside a LangGraph `ToolNode`, which turns tool errors into messages, a reply or block from a tool check reaches the model as an error message instead; use the Deep Agents middleware to reply for an agent's tools. |
+| Deep Agents middleware | The model's turn (`AIMessage`) or the tool's `ToolMessage`. A `ToolMessage` you return is bound to the tool call and message it replaces. A LangGraph `Command` is accepted only as the model's turn; anywhere else it throws `FirewallMiddlewareError`. It does not count toward `maxBlockedAttempts`. |
 | `createLangChainHandler` | A block. A callback cannot replace a result, so `ctx.respond()` and any returned value block. |
 
 In the Vercel AI SDK middleware with `parallel: true`, a reply or an error from
@@ -635,7 +645,10 @@ identity and does not change enforcement behavior.
 - `OutcomesCompatibilityError`: thrown when a call sent custom outcomes and the
   deployment did not evaluate them. Fail-open adapters propagate it.
 - `FirewallMiddlewareError`: thrown when an outcome handler calls `next()` with
-  arguments or more than once.
+  arguments, more than once, or after it returned; when the Vercel AI SDK
+  middleware gets a value from a handler that is neither a string nor a reply
+  it built; and when a LangGraph `Command` is returned anywhere but a Deep
+  Agents model turn, including as the answer to a protected tool's tool call.
 
 `PromptBlockedException` remains as a deprecated alias of
 `FirewallBlockedException`.
@@ -657,8 +670,8 @@ history for the batch.
 ## Batch Classification
 
 `classifyBatch()` is deprecated. Send one `classify()` per input instead; a
-batch cannot carry custom outcomes, so on a client with custom outcomes it
-throws `OutcomesCompatibilityError`.
+batch cannot carry custom outcomes, so it throws `OutcomesCompatibilityError`
+when an item's hook would send one.
 
 Use `classifyBatch()` to classify up to 100 independent inputs in one call.
 Split larger workloads into batches of 100 or fewer inputs.

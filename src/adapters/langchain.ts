@@ -9,6 +9,7 @@ import type { BaseCallbackHandler } from "@langchain/core/callbacks/base";
 import type { Firewall } from "../firewall.js";
 import {
   FirewallBlockedException,
+  FirewallMiddlewareError,
   isOutcomesCompatibilityError,
   isReviewCompatibilityError,
 } from "../exceptions.js";
@@ -27,6 +28,7 @@ import type {
 import { validateMode } from "../modes.js";
 import { Deferred, conversationId } from "../pending.js";
 import { withOutcomeSnapshot } from "../rules.js";
+import { replyText } from "./enforce.js";
 import {
   extractTextFromDocuments,
   extractTextFromLLMResult,
@@ -52,6 +54,24 @@ class OutcomeReply extends FirewallBlockedException {
       ...(blocked.result === undefined ? {} : { result: blocked.result }),
     });
     Object.setPrototypeOf(this, OutcomeReply.prototype);
+    this.message = `${blocked.message}; an outcome handler supplied a reply`;
+  }
+}
+
+function toolOutputText(output: unknown): string {
+  const message = output as { content?: unknown; _getType?: unknown } | null;
+  return typeof message === "object" && message !== null && typeof message._getType === "function"
+    ? extractMessageText(message.content as LangChainDucktypedMessage["content"])
+    : String(output);
+}
+
+function toolInputOf(input: string): unknown {
+  try {
+    const parsed: unknown = JSON.parse(input);
+    return typeof parsed === "object" && parsed !== null ? parsed : input;
+  } catch (error) {
+    if (error instanceof SyntaxError) return input;
+    throw error;
   }
 }
 
@@ -137,6 +157,8 @@ async function buildLangChainHandler(
       deferred.drop(runId);
     }
   };
+  const toolNames = new Map<string, string>();
+  const MAX_TOOL_NAMES = 4096;
   let finishRun = (runId: string): void => {
     dropScope(runId);
     threads.finish(runId);
@@ -205,6 +227,7 @@ async function buildLangChainHandler(
     runId: string,
     request: ClassifyOptions,
     toolName?: string,
+    toolInput?: unknown,
   ): Promise<boolean> => {
     notify(result, text, hookLabel, runId, toolName);
     const blocked = (): FirewallBlockedException => new FirewallBlockedException({
@@ -219,6 +242,7 @@ async function buildLangChainHandler(
       text,
       hook: hookLabel,
       ...(toolName !== undefined ? { toolName } : {}),
+      ...(toolInput !== undefined ? { toolInput } : {}),
       ...(request.metadata !== undefined ? { metadata: request.metadata } : {}),
       signal: boundIdentity?.signal ?? new AbortController().signal,
       outcomes: options.outcomes,
@@ -246,6 +270,7 @@ async function buildLangChainHandler(
     request: ClassifyOptions,
     toolName: string | undefined,
     queue: (call: () => Promise<BlockResult>) => Promise<BlockResult>,
+    toolInput?: unknown,
   ): Promise<boolean> => {
     let result: BlockResult;
     try {
@@ -260,7 +285,7 @@ async function buildLangChainHandler(
       logger("classification failed, allowing prompt through", err);
       return false;
     }
-    return report(result, text, hookLabel, runId, request, toolName);
+    return report(result, text, hookLabel, runId, request, toolName, toolInput);
   };
 
   const settle = (runId: string): Promise<void> => deferred.join(threads.root(runId));
@@ -287,7 +312,7 @@ async function buildLangChainHandler(
   };
 
   const classify = async (
-    text: string, hook: HookLabel, runId: string, toolName?: string, onAllowed?: () => void,
+    text: string, hook: HookLabel, runId: string, toolName?: string, onAllowed?: () => void, toolInput?: unknown,
   ): Promise<void> => {
     const request: ClassifyOptions = {
       hook,
@@ -303,7 +328,7 @@ async function buildLangChainHandler(
     const check = async (
       queue: (call: () => Promise<BlockResult>) => Promise<BlockResult> = (call) => call(),
     ): Promise<void> => {
-      if (await classifyEvent(text, hook, runId, request, toolName, queue)) onAllowed?.();
+      if (await classifyEvent(text, hook, runId, request, toolName, queue, toolInput)) onAllowed?.();
     };
     const queued = (call: () => Promise<BlockResult>): Promise<BlockResult> =>
       firewall.pending.submit(call, conversation);
@@ -476,14 +501,23 @@ async function buildLangChainHandler(
 
     override async handleToolStart(
       tool: { name?: string } | undefined, inputStr: string, runId: string, parentRunId?: string,
-      tags?: string[], metadata?: Record<string, unknown>,
+      tags?: string[], metadata?: Record<string, unknown>, runName?: string,
     ): Promise<Run> {
+      const toolName = tool?.name ?? (tool as { kwargs?: { name?: string } } | undefined)?.kwargs?.name ?? runName;
+      if (toolName !== undefined) {
+        toolNames.set(runId, toolName);
+        if (toolNames.size > MAX_TOOL_NAMES) toolNames.delete(toolNames.keys().next().value!);
+      }
       const run = this.getRunById(runId) ?? this._createRunForToolStart(
-        serialized(tool, tool?.name ?? "tool"), inputStr, runId, parentRunId, tags, metadata,
+        serialized(tool, toolName ?? "tool"), inputStr, runId, parentRunId, tags, metadata, toolName,
       );
       if (includeTool && enabledHooks.has(FirewallHook.TOOL_START)) {
         const text = extractTextFromToolInput(inputStr);
-        if (text) await classify(text, FIREWALL_HOOK_TO_LABEL[FirewallHook.TOOL_START], runId, tool?.name);
+        if (text) {
+          await classify(
+            text, FIREWALL_HOOK_TO_LABEL[FirewallHook.TOOL_START], runId, toolName, undefined, toolInputOf(inputStr),
+          );
+        }
       }
       return run;
     }
@@ -521,8 +555,9 @@ async function buildLangChainHandler(
       try {
         if (!this.getRunById(runId)) this._createRunForToolStart(serialized(undefined, "tool"), "", runId);
         if (includeTool && enabledHooks.has(FirewallHook.TOOL_END)) {
-          const text = String(output).trim();
-          if (text) await classify(text, FIREWALL_HOOK_TO_LABEL[FirewallHook.TOOL_END], runId, kwargs?.name);
+          const text = toolOutputText(output).trim();
+          const toolName = kwargs?.name ?? toolNames.get(runId);
+          if (text) await classify(text, FIREWALL_HOOK_TO_LABEL[FirewallHook.TOOL_END], runId, toolName);
         }
         await settleRoot(runId);
         return await super.handleToolEnd(output, runId);
@@ -586,9 +621,13 @@ async function buildLangChainHandler(
   const handler = new SilmarilFirewallHandler();
   finishRun = (runId: string): void => {
     dropScope(runId);
+    toolNames.delete(runId);
     handler.finishRun(runId);
   };
-  handlerCleanups.set(handler, () => handler.finishAll());
+  handlerCleanups.set(handler, () => {
+    toolNames.clear();
+    handler.finishAll();
+  });
   if (hold !== undefined) handlerHolds.set(handler, hold);
   return handler;
 }
@@ -632,11 +671,53 @@ async function* withheld<T>(upstream: AsyncIterable<T>, holds: readonly Deferred
   }
 }
 
-function isChatModel(runnable: unknown, isBinding: (thing: unknown) => thing is { bound: unknown }): boolean {
+function answering(runnable: unknown, isBinding: (thing: unknown) => thing is { bound: unknown }): unknown {
+  const seen = new Set<unknown>();
   let inner = runnable;
-  while (isBinding(inner)) inner = inner.bound;
-  const model = inner as { _modelType?: unknown };
+  for (;;) {
+    if (seen.has(inner)) throw new TypeError("Cannot protect cyclic runnable bindings");
+    seen.add(inner);
+    if (isBinding(inner)) {
+      inner = inner.bound;
+    } else if (typeof inner === "object" && inner !== null && "runnable" in inner
+      && Array.isArray((inner as { fallbacks?: unknown }).fallbacks)) {
+      inner = (inner as { runnable: unknown }).runnable;
+    } else {
+      return inner;
+    }
+  }
+}
+
+function isTool(runnable: unknown): boolean {
+  const candidate = runnable as { lc_namespace?: unknown; _call?: unknown } | null;
+  return typeof candidate === "object" && candidate !== null && Array.isArray(candidate.lc_namespace)
+    && candidate.lc_namespace[1] === "tools" && "schema" in candidate && typeof candidate._call === "function";
+}
+
+function isChatModel(runnable: unknown): boolean {
+  const model = runnable as { _modelType?: unknown };
   return typeof model._modelType === "function" && model._modelType() === "base_chat_model";
+}
+
+interface ToolCallIdentity {
+  readonly id: string;
+  readonly name?: string;
+}
+
+function identifiedCall(call: unknown): ToolCallIdentity | undefined {
+  const { id, name } = (call ?? {}) as { id?: unknown; name?: unknown };
+  return typeof id === "string" && id !== "" ? { id, ...(typeof name === "string" ? { name } : {}) } : undefined;
+}
+
+function toolCallOf(input: unknown, config: unknown): ToolCallIdentity | undefined {
+  const given = input as { type?: unknown } | null;
+  const passed = typeof given === "object" && given !== null && given.type === "tool_call" ? identifiedCall(given) : undefined;
+  return passed ?? identifiedCall((config as { toolCall?: unknown } | undefined)?.toolCall);
+}
+
+function isContentBlocks(content: unknown): content is Array<{ type: string }> {
+  return Array.isArray(content) && content.length > 0
+    && content.every((block) => typeof block === "object" && block !== null && typeof block.type === "string");
 }
 
 /** Protect a runnable using its actual invocation config, including direct model/tool calls. */
@@ -649,12 +730,35 @@ export async function protectLangChainRunnable<RunInput, RunOutput, CallOptions 
   rejectConversationOptions(options);
   firewall.rules(undefined, options.outcomes);
   const { RunnableBinding, RunnableRetry, ensureConfig, mergeConfigs } = await import("@langchain/core/runnables");
-  const { IterableReadableStream } = await import("@langchain/core/utils/stream");
-  const { AIMessage, AIMessageChunk } = await import("@langchain/core/messages");
-  const chatModel = isChatModel(runnable, RunnableBinding.isRunnableBinding);
-  const replied = (error: unknown, text: (content: string) => unknown): RunOutput => {
+  const { IterableReadableStream, concat } = await import("@langchain/core/utils/stream");
+  const { AIMessage, AIMessageChunk, ToolMessage, isBaseMessage } = await import("@langchain/core/messages");
+  const inner = answering(runnable, RunnableBinding.isRunnableBinding);
+  const chatModel = isChatModel(inner);
+  const tool = isTool(inner);
+  const toolName = tool ? (inner as { name?: string }).name : undefined;
+  const replied = (error: unknown, text: (content: string) => unknown, call?: ToolCallIdentity): RunOutput => {
     if (!(error instanceof OutcomeReply)) throw error;
-    return (chatModel && typeof error.content === "string" ? text(error.content) : error.content) as RunOutput;
+    const { content } = error;
+    if (tool && call !== undefined) {
+      if ((content as { lg_name?: unknown } | null)?.lg_name === "Command") {
+        throw new FirewallMiddlewareError("a Command cannot answer a tool call; reply with content or a ToolMessage");
+      }
+      const own = isBaseMessage(content) && ToolMessage.isInstance(content) ? content : undefined;
+      const name = toolName ?? call.name ?? own?.name;
+      return new ToolMessage({
+        content: isBaseMessage(content) ? content.content : isContentBlocks(content) ? content : replyText(content),
+        tool_call_id: call.id,
+        ...(name === undefined ? {} : { name }),
+        ...(own?.artifact === undefined ? {} : { artifact: own.artifact }),
+        ...(own?.status === undefined ? {} : { status: own.status }),
+        ...(own === undefined ? {} : {
+          additional_kwargs: own.additional_kwargs,
+          response_metadata: own.response_metadata,
+          ...(own.metadata === undefined ? {} : { metadata: own.metadata }),
+        }),
+      }) as RunOutput;
+    }
+    return (chatModel && typeof content === "string" ? text(content) : content) as RunOutput;
   };
   const configFactories = [async (config: RunnableConfig): Promise<RunnableConfig> => {
     const effective = ensureConfig(config);
@@ -689,7 +793,7 @@ export async function protectLangChainRunnable<RunInput, RunOutput, CallOptions 
       try {
         return await this.bound.invoke(input, scoped.config);
       } catch (error) {
-        return replied(error, (content) => new AIMessage(content));
+        return replied(error, (content) => new AIMessage(content), toolCallOf(input, options));
       } finally {
         scoped.dispose();
       }
@@ -702,7 +806,7 @@ export async function protectLangChainRunnable<RunInput, RunOutput, CallOptions 
         upstream = await this.bound.stream(input, scoped.config);
       } catch (error) {
         scoped.dispose();
-        const reply = replied(error, chunk);
+        const reply = replied(error, chunk, toolCallOf(input, options));
         return IterableReadableStream.fromAsyncGenerator((async function* () {
           yield reply;
         })());
@@ -716,7 +820,7 @@ export async function protectLangChainRunnable<RunInput, RunOutput, CallOptions 
           }
         } catch (error) {
           if (delivered) throw error;
-          yield replied(error, chunk);
+          yield replied(error, chunk, toolCallOf(input, options));
         } finally {
           scoped.dispose();
         }
@@ -729,14 +833,21 @@ export async function protectLangChainRunnable<RunInput, RunOutput, CallOptions 
     }
     override async *transform(generator: AsyncGenerator<RunInput>, options?: Partial<CallOptions>): AsyncGenerator<RunOutput> {
       let delivered = false;
+      let merged: unknown;
+      const inputs = (async function* () {
+        for await (const input of generator) {
+          merged = merged === undefined ? input : concat(merged as never, input as never);
+          yield input;
+        }
+      })();
       try {
-        for await (const next of super.transform(generator, options)) {
+        for await (const next of super.transform(inputs, options)) {
           delivered = true;
           yield next;
         }
       } catch (error) {
         if (delivered) throw error;
-        yield replied(error, (content) => new AIMessageChunk(content));
+        yield replied(error, (content) => new AIMessageChunk(content), toolCallOf(merged, options));
       }
     }
     override withConfig(config: Partial<CallOptions>) {

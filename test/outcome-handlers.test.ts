@@ -115,6 +115,7 @@ describe("custom outcomes on the wire", () => {
     [{ scraping: { prompt: SCRAPING, hooks: "user_input" } }, "hooks must be a non-empty list of hook labels"],
     [{ scraping: { prompt: SCRAPING, hooks: ["user-input"] } }, "hooks must be a non-empty list of hook labels"],
     [{ scraping: { prompt: SCRAPING, hooks: [] } }, "hooks must be a non-empty list of hook labels"],
+    [{ scraping: { prompt: SCRAPING, hooks: [HookLabel.UNKNOWN] } }, "hooks must be a non-empty list of hook labels"],
     [{ scraping: "Truncated emoji \uD83D" }, "prompt is not valid Unicode text"],
     [{ scraping: { prompt: SCRAPING, handler: "block" } }, "handler must be a function"],
   ])("refuses the malformed rule %j", (outcomes, message) => {
@@ -123,7 +124,7 @@ describe("custom outcomes on the wire", () => {
 
   it("keeps the rules it was given, whatever later happens to the caller's objects", async () => {
     const calls = runtime(CLEAN);
-    const rule = { prompt: SCRAPING, hooks: [HookLabel.USER_INPUT] as HookLabel[] };
+    const rule = { prompt: SCRAPING, hooks: [HookLabel.USER_INPUT] as Exclude<HookLabel, "unknown">[] };
     const outcomes: Record<string, unknown> = { scraping: rule };
     const fw = firewall({ outcomes: outcomes as never });
     outcomes.Bad = "y";
@@ -221,6 +222,17 @@ describe("a deployment that did not evaluate custom outcomes", () => {
       expect(unrelated).toBeInstanceOf(SilmarilApiError);
       expect(unrelated).not.toBeInstanceOf(OutcomesCompatibilityError);
     }
+  });
+
+  it("batches when no item's hook would send a custom outcome", async () => {
+    const calls = runtime({ body: decisions(allowed(), allowed()) });
+    const fw = firewall({ outcomes: { bulk_export: { prompt: EXPORT, hooks: [HookLabel.TOOL_CALL] } } });
+
+    await fw.classifyBatch(["a", "b"], { hooks: [HookLabel.USER_INPUT, null] });
+    await expect(fw.classifyBatch(["a"], { hooks: [HookLabel.TOOL_CALL] }))
+      .rejects.toBeInstanceOf(OutcomesCompatibilityError);
+
+    expect(calls).toHaveLength(1);
   });
 
   it("is an error to batch on a client with custom outcomes", async () => {

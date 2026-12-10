@@ -8,7 +8,7 @@ import type { BlockResult, OutcomeContext, OutcomeHandler, Outcomes } from "./ty
 
 const SLUG = /^[a-z][a-z0-9_]{0,63}$/;
 const LONE_SURROGATE = /\p{Cs}/u;
-const HOOKS = new Set<string>(Object.values(HookLabel));
+const HOOKS = new Set<string>(Object.values(HookLabel).filter((hook) => hook !== HookLabel.UNKNOWN));
 const SECURITY = new Set<string>(SECURITY_OUTCOMES);
 const RESERVED = new Set<string>(RESERVED_OUTCOMES);
 

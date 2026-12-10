@@ -24,9 +24,9 @@
   was reached under.
 - Export `VercelV4CallOptions`, `VercelV4GenerateResult` and
   `VercelV4StreamPart`.
-- Deprecate `classifyBatch()`. Send one `classify()` per input. On a client
-  with custom outcomes it throws `OutcomesCompatibilityError`, because a batch
-  cannot carry them.
+- Deprecate `classifyBatch()`. Send one `classify()` per input. It throws
+  `OutcomesCompatibilityError` when an item's hook would send custom outcomes,
+  because a batch cannot carry them.
 
 ## 1.0.8
 

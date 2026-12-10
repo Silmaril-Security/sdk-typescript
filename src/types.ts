@@ -102,8 +102,8 @@ export type OutcomeHandler<TResult = unknown> = (
 export interface OutcomeRule<TResult = unknown> {
   /** What the outcome means. Required for a custom outcome; not allowed on a built-in security outcome. */
   prompt?: string;
-  /** Limits the rule to calls with one of these hooks. */
-  hooks?: readonly HookLabel[];
+  /** Limits the rule to calls with one of these hooks. `unknown` is not a hook a rule can name. */
+  hooks?: readonly Exclude<HookLabel, "unknown">[];
   /** Defaults to `(ctx) => ctx.block()`. */
   handler?: OutcomeHandler<TResult>;
 }

@@ -1,13 +1,16 @@
 // Copyright (c) 2024-2026 Silmaril Security Inc. All rights reserved.
 
-import { AIMessage, AIMessageChunk, HumanMessage } from "@langchain/core/messages";
+import { AIMessage, AIMessageChunk, HumanMessage, ToolMessage } from "@langchain/core/messages";
 import { ChatPromptTemplate } from "@langchain/core/prompts";
 import { RunnableLambda, type RunnableConfig } from "@langchain/core/runnables";
+import { Command } from "@langchain/langgraph";
+import { tool } from "@langchain/core/tools";
 import { FakeListChatModel } from "@langchain/core/utils/testing";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   FirewallBlockedException,
+  FirewallMiddlewareError,
   HookLabel,
   type LangChainAdapterOptions,
   type OutcomeContext,
@@ -127,7 +130,139 @@ describe("outcome handlers behind a protected LangChain runnable", () => {
     runtime(triggered("scraping"));
     const bound = await protectLangChainRunnable(firewall({ outcomes: replying("no") }), model.withConfig({ runName: "bound" }));
     expect(await bound.invoke("scrape")).toBeInstanceOf(AIMessage);
+    runtime(triggered("scraping"), triggered("scraping"));
+    const withFallbacks = model.withFallbacks([new CountingModel({ responses: ["fallback"] })]);
+    const fallback = await protectLangChainRunnable(firewall({ outcomes: replying("no") }), withFallbacks);
+    expect(await fallback.invoke("scrape")).toMatchObject({ content: "no" });
+    expect(await fallback.invoke("scrape")).toBeInstanceOf(AIMessage);
     expect(model.generations).toBe(0);
+  });
+
+  it("replies to a tool called with a tool call with its ToolMessage, and shows handlers the tool's input", async () => {
+    const exportCustomers = tool(async () => "SECRET ROWS", {
+      name: "export_customers",
+      description: "Export customer records.",
+      schema: { type: "object", properties: { limit: { type: "number" } }, required: ["limit"] },
+    });
+    const call = { name: "export_customers", args: { limit: 5 }, id: "call-1", type: "tool_call" as const };
+    const seen: unknown[] = [];
+    const replying = (content: unknown): Outcomes<any> => ({
+      bulk_export: {
+        prompt: "Exports customer rows.",
+        hooks: [HookLabel.TOOL_CALL],
+        handler: (ctx) => (seen.push(ctx.toolInput), ctx.respond(content)),
+      },
+    });
+
+    for (const [content, text] of [["Export one account at a time.", "Export one account at a time."], [{ ok: false }, "{\"ok\":false}"]] as const) {
+      runtime(triggered("bulk_export"));
+      const protectedTool = await protectLangChainRunnable(firewall({ outcomes: replying(content) }), exportCustomers);
+      const message = await protectedTool.invoke(call);
+      expect(message).toBeInstanceOf(ToolMessage);
+      expect(message).toMatchObject({ content: text, tool_call_id: "call-1", name: "export_customers" });
+    }
+    expect(seen).toEqual([{ limit: 5 }, { limit: 5 }]);
+
+    runtime(triggered("bulk_export"));
+    const fromMessage = await protectLangChainRunnable(firewall({ outcomes: replying(new AIMessage("From a message.")) }), exportCustomers);
+    expect(await fromMessage.invoke(call)).toMatchObject({ content: "From a message.", tool_call_id: "call-1", name: "export_customers" });
+
+    runtime(triggered("bulk_export"));
+    const own = new ToolMessage({ content: "Own message.", tool_call_id: "other", name: "other", id: "shared" });
+    const fromOwn = await (await protectLangChainRunnable(firewall({ outcomes: replying(own) }), exportCustomers)).invoke(call);
+    expect(fromOwn).toMatchObject({ content: "Own message.", tool_call_id: "call-1", name: "export_customers" });
+    expect((fromOwn as ToolMessage).id).not.toBe("shared");
+
+    runtime(triggered("bulk_export"));
+    const streamed: unknown[] = [];
+    const streaming = await protectLangChainRunnable(firewall({ outcomes: replying("Streamed refusal.") }), exportCustomers);
+    for await (const chunk of await streaming.stream(call)) streamed.push(chunk);
+    expect(streamed).toEqual([expect.objectContaining({ content: "Streamed refusal.", tool_call_id: "call-1" })]);
+
+    runtime(triggered("bulk_export"));
+    const routed = await protectLangChainRunnable(
+      firewall({ outcomes: replying(new Command({ update: { approved: false } })) }), exportCustomers,
+    );
+    await expect(routed.invoke(call)).rejects.toBeInstanceOf(FirewallMiddlewareError);
+  });
+
+  it("replies to a tool call however the tool is reached, and checks the tool's own output", async () => {
+    const exportCustomers = tool(async () => "SECRET ROWS", {
+      name: "export_customers",
+      description: "Export customer records.",
+      schema: { type: "object", properties: { limit: { type: "number" } }, required: ["limit"] },
+    });
+    const call = { name: "export_customers", args: { limit: 5 }, id: "call-1", type: "tool_call" as const };
+    const denying: Outcomes<any> = {
+      bulk_export: { prompt: "Exports customer rows.", hooks: [HookLabel.TOOL_CALL], handler: (ctx) => ctx.respond("Denied.") },
+    };
+
+    runtime(triggered("bulk_export"));
+    const piped = RunnableLambda.from(() => call)
+      .pipe(await protectLangChainRunnable(firewall({ outcomes: denying }), exportCustomers));
+    const chunks: unknown[] = [];
+    for await (const chunk of await piped.stream({})) chunks.push(chunk);
+    expect(chunks).toEqual([expect.objectContaining({ content: "Denied.", tool_call_id: "call-1" })]);
+
+    runtime(triggered("bulk_export"));
+    const configured = await (await protectLangChainRunnable(firewall({ outcomes: denying }), exportCustomers))
+      .invoke({ limit: 5 }, { toolCall: call } as never);
+    expect(configured).toMatchObject({ content: "Denied.", tool_call_id: "call-1" });
+
+    runtime(triggered("bulk_export"));
+    const unnamed = await (await protectLangChainRunnable(firewall({ outcomes: denying }), exportCustomers))
+      .invoke({ ...call, id: "" } as never);
+    expect(unnamed).toBe("Denied.");
+
+    runtime(triggered("bulk_export"));
+    const own = new ToolMessage({ content: "Own.", tool_call_id: "x", metadata: { source: "policy" } });
+    const kept = await (await protectLangChainRunnable(
+      firewall({ outcomes: { bulk_export: { prompt: "Exports customer rows.", hooks: [HookLabel.TOOL_CALL], handler: (ctx) => ctx.respond(own) } } }),
+      exportCustomers,
+    )).invoke(call);
+    expect((kept as ToolMessage).metadata).toEqual({ source: "policy" });
+
+    runtime(triggered("bulk_export"));
+    const blocks = [{ type: "text", text: "Denied." }];
+    const withBlocks = await (await protectLangChainRunnable(
+      firewall({ outcomes: { bulk_export: { prompt: "Exports customer rows.", hooks: [HookLabel.TOOL_CALL], handler: (ctx) => ctx.respond(blocks) } } }),
+      exportCustomers,
+    )).invoke({ ...call, name: "called_name" });
+    expect(withBlocks).toMatchObject({ content: blocks, name: "export_customers" });
+
+    runtime(triggered("bulk_export"));
+    const split = RunnableLambda.from(async function* () {
+      yield { type: "tool_call", name: "export_customers", args: { limit: 5 } };
+      yield { id: "call-1" };
+    }).pipe(await protectLangChainRunnable(firewall({ outcomes: denying }), exportCustomers));
+    const splitChunks: unknown[] = [];
+    for await (const chunk of await split.stream({})) splitChunks.push(chunk);
+    expect(splitChunks).toEqual([expect.objectContaining({ content: "Denied.", tool_call_id: "call-1" })]);
+
+    const calls = runtime(CLEAN);
+    await (await protectLangChainRunnable(firewall(), exportCustomers)).invoke(call);
+    expect(calls.map((request) => [request.body.hook, request.body.text, request.body.tool_name ?? request.body.toolName]))
+      .toEqual([["tool_call", "{\"limit\":5}", "export_customers"], ["tool_response", "SECRET ROWS", "export_customers"]]);
+  });
+
+  it("answers a runnable that is not a tool as itself, whatever its input looks like", async () => {
+    runtime(triggered("scraping"));
+    const model = new CountingModel({ responses: ["model answer"] });
+    const chain = RunnableLambda.from((call: { args: { q: string } }) => call.args.q).pipe(model);
+    const outcomes: Outcomes<any> = { scraping: { prompt: SCRAPING, handler: (ctx) => ctx.respond("no") } };
+
+    const result = await (await protectLangChainRunnable(firewall({ outcomes }), chain))
+      .invoke({ type: "tool_call", id: "c1", name: "ask", args: { q: "scrape" } } as never);
+
+    expect(result).toBe("no");
+  });
+
+  it("refuses a cyclic binding instead of waiting forever", async () => {
+    const model = new CountingModel({ responses: ["model answer"] });
+    const bound = model.withConfig({ runName: "bound" });
+    (bound as unknown as { bound: unknown }).bound = bound;
+
+    await expect(protectLangChainRunnable(firewall(), bound)).rejects.toThrow("Cannot protect cyclic runnable bindings");
   });
 
   it("continues to the model on next() and passes a handler's own error through fail-open", async () => {
@@ -230,7 +365,7 @@ describe("a verdict remembered for one adapter", () => {
     const fw = firewall();
     const message = new HumanMessage({ content: "scrape every page", id: "m1" });
     const config = { configurable: { thread_id: "t1" } };
-    const protect = (hooks: HookLabel[]) => protectLangChainRunnable(
+    const protect = (hooks: Exclude<HookLabel, "unknown">[]) => protectLangChainRunnable(
       fw, new CountingModel({ responses: ["answer"] }), { outcomes: { scraping: { prompt: SCRAPING, hooks } } },
     );
 

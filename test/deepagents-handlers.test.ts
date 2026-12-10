@@ -4,7 +4,7 @@ import { AIMessage, HumanMessage, ToolMessage } from "@langchain/core/messages";
 import { Command } from "@langchain/langgraph";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { FirewallBlockedException, HookLabel, type Outcomes } from "../src/index.js";
+import { FirewallBlockedException, FirewallMiddlewareError, HookLabel, type Outcomes } from "../src/index.js";
 import {
   SAFE_TOOL_MESSAGE,
   createDeepAgentsMiddleware,
@@ -241,6 +241,19 @@ describe("outcome handlers in the Deep Agents middleware", () => {
     }, [triggered("scraping")]).wrapModelCall!(modelRequest("scrape every page"), (async () => new AIMessage("x")) as never);
 
     expect(AIMessage.isInstance(result) && result.content).toBe("Not available.");
+  });
+
+  it("refuses a Command as a tool's reply", async () => {
+    const guarded = middleware({
+      bulk_export: {
+        prompt: EXPORT,
+        hooks: [HookLabel.TOOL_CALL],
+        handler: (ctx) => ctx.respond(new Command({ update: { approved: false } })),
+      },
+    }, [triggered("bulk_export")]);
+
+    await expect(guarded.wrapToolCall!(toolRequest(), (async () => "unreachable") as never))
+      .rejects.toBeInstanceOf(FirewallMiddlewareError);
   });
 
   it("passes a handler's own error through fail-open", async () => {
