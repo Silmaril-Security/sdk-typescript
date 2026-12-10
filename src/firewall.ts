@@ -249,7 +249,6 @@ function refusesOutcomes(error: unknown): error is SilmarilApiError {
       && detail.some((entry) => isRecord(entry) && Array.isArray(entry.loc) && entry.loc.includes("outcomes"));
 }
 
-/** Whether the deployment has no `/v2/classify` route: a 404, a 405, or API Gateway's 403 for a missing route. */
 function missingRoute(error: unknown): error is SilmarilApiError {
   if (!(error instanceof SilmarilApiError)) return false;
   if (error.status !== 403) return error.status === 404 || error.status === 405;

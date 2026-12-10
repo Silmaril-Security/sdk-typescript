@@ -26,7 +26,6 @@ export function abortUpstream(params: object, reason: unknown): void {
   links.get(params)?.controller.abort(reason);
 }
 
-/** Run a model call, then stop following the caller's signal for it. */
 export async function linkedCall<T>(params: object, call: () => Promise<T>): Promise<T> {
   try {
     return await call();
@@ -35,7 +34,6 @@ export async function linkedCall<T>(params: object, call: () => Promise<T>): Pro
   }
 }
 
-/** Run a streaming model call, and stop following the caller's signal once its stream ends, fails or is cancelled. */
 export async function linkedStream<T extends { readonly stream: ReadableStream<unknown> }>(
   params: object,
   call: () => Promise<T>,

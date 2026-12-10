@@ -82,10 +82,7 @@ function validRule(slug: string, { prompt, hooks, handler }: Exclude<Outcomes<an
   };
 }
 
-/**
- * The rules that apply to a call with this hook. A rule that names hooks applies
- * only to those, so a call without a hook cannot send a custom outcome limited to them.
- */
+/** The rules that apply to a call with this hook. A rule that names hooks applies only to those. */
 export function rulesFor(rules: Rules, hook: HookLabel | undefined): Rules {
   const limited = hook === undefined
     ? [...rules].find(([, rule]) => rule.hooks !== undefined && rule.prompt !== undefined)
