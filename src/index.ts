@@ -36,14 +36,11 @@ export {
   Outcome,
   HARMFUL_OUTCOMES,
   OUTCOME_DESCRIPTIONS,
-  RESERVED_OUTCOMES,
-  SECURITY_OUTCOMES,
   isHarmfulOutcome,
 } from "./outcomes.js";
 
 export type {
   KnownHarmfulOutcome,
-  SecurityOutcome,
 } from "./outcomes.js";
 
 export type {

@@ -23,6 +23,7 @@ import {
   replyEnding,
   replyStream,
   replyText,
+  toolInputOf,
   withReply,
   type Check,
 } from "./enforce.js";
@@ -340,7 +341,7 @@ export function createMiddlewareV4(
           hook: HookLabel.TOOL_CALL,
           toolName: part.toolName,
           toolCallId: part.toolCallId,
-          toolInput: part.input,
+          toolInput: toolInputOf(part.input),
         });
       }
     }
@@ -565,7 +566,7 @@ export function createMiddlewareV4(
         }
         try {
           const reply = await replyOrBlock(
-            { text: input, hook: HookLabel.TOOL_CALL, toolName: segment.toolName, toolCallId: segment.id, toolInput: input },
+            { text: input, hook: HookLabel.TOOL_CALL, toolName: segment.toolName, toolCallId: segment.id, toolInput: toolInputOf(input) },
             params.abortSignal,
           );
           resolveSegment(segment, undefined);

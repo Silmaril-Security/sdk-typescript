@@ -1,7 +1,6 @@
 // Copyright (c) 2024-2026 Silmaril Security Inc. All rights reserved.
 
 import { FirewallMiddlewareError } from "./exceptions.js";
-import { RESERVED_OUTCOMES, SECURITY_OUTCOMES } from "./outcomes.js";
 import { HookLabel } from "./hooks.js";
 import { digest } from "./verdicts.js";
 import type { BlockResult, OutcomeContext, OutcomeHandler, Outcomes } from "./types.js";
@@ -9,8 +8,6 @@ import type { BlockResult, OutcomeContext, OutcomeHandler, Outcomes } from "./ty
 const SLUG = /^[a-z][a-z0-9_]{0,63}$/;
 const LONE_SURROGATE = /\p{Cs}/u;
 const HOOKS = new Set<string>(Object.values(HookLabel).filter((hook) => hook !== HookLabel.UNKNOWN));
-const SECURITY = new Set<string>(SECURITY_OUTCOMES);
-const RESERVED = new Set<string>(RESERVED_OUTCOMES);
 
 interface Rule {
   readonly prompt?: string;
@@ -46,19 +43,24 @@ export function mergeOutcomes(...layers: readonly (Outcomes<any> | undefined)[])
       if (typeof declared !== "string" && (typeof declared !== "object" || declared === null || Array.isArray(declared))) {
         throw new Error(`Firewall: outcome ${JSON.stringify(slug)} must be a prompt string or a rule object`);
       }
-      rules.set(slug, validRule(slug, typeof declared === "string" ? { prompt: declared } : declared));
+      const rule = validRule(slug, typeof declared === "string" ? { prompt: declared } : declared);
+      if (rule.prompt === undefined && rules.get(slug)?.prompt !== undefined) {
+        throw new Error(`Firewall: custom outcome ${slug} needs a prompt; an earlier layer declares it with one`);
+      }
+      rules.set(slug, rule);
     }
   }
   return rules;
 }
 
 function validRule(slug: string, { prompt, hooks, handler }: Exclude<Outcomes<any>[string], string>): Rule {
-  if (SECURITY.has(slug)) {
-    if (prompt !== undefined) {
-      throw new Error(`Firewall: built-in outcome ${slug} takes no prompt`);
+  if (!SLUG.test(slug)) {
+    throw new Error(`Firewall: ${JSON.stringify(slug)} is not a usable outcome slug`);
+  }
+  if (prompt === undefined) {
+    if (handler === undefined) {
+      throw new Error(`Firewall: outcome ${slug} needs a prompt or a handler`);
     }
-  } else if (!SLUG.test(slug) || RESERVED.has(slug)) {
-    throw new Error(`Firewall: ${JSON.stringify(slug)} is not a usable custom outcome slug`);
   } else if (typeof prompt !== "string" || prompt.trim() === "") {
     throw new Error(`Firewall: custom outcome ${slug} needs a non-blank prompt`);
   } else if (LONE_SURROGATE.test(prompt)) {
@@ -93,15 +95,27 @@ export function wireOutcomes(rules: Rules): Record<string, string> | undefined {
   return prompts.length === 0 ? undefined : Object.fromEntries(prompts) as Record<string, string>;
 }
 
+const handlerIds = new WeakMap<OutcomeHandler<any>, number>();
+let handlerCount = 0;
+
+function handlerId(handler: OutcomeHandler<any>): number {
+  let id = handlerIds.get(handler);
+  if (id === undefined) {
+    id = handlerCount++;
+    handlerIds.set(handler, id);
+  }
+  return id;
+}
+
 /**
- * Identifies the rules a verdict was enforced under, by prompt and by whether a
- * handler decides it; undefined when there were none.
+ * Identifies the rules a verdict was enforced under, by prompt and by the
+ * handler that decides it; undefined when there were none.
  */
 export async function outcomesHash(rules: Rules): Promise<string | undefined> {
   return rules.size === 0
     ? undefined
     : digest(JSON.stringify(
-      [...rules].map(([slug, rule]) => [slug, rule.prompt ?? null, rule.handler !== undefined]),
+      [...rules].map(([slug, rule]) => [slug, rule.prompt ?? null, rule.handler === undefined ? null : handlerId(rule.handler)]),
     ));
 }
 
@@ -111,16 +125,19 @@ export function triggeredOutcomes(result: BlockResult): readonly string[] {
 }
 
 /**
- * The order handlers run in: built-in security outcomes, then custom outcomes
- * as declared. The verdict only selects which triggered; an outcome no rule
- * declares runs last, where it blocks.
+ * The order handlers run in: a triggered outcome without a handler, declared or
+ * not, first, where it blocks before any handler runs, then rules without a
+ * prompt, which handle built-in outcomes, then custom outcomes, each as
+ * declared. The verdict only selects which triggered.
  */
 export function dispatchOrder(rules: Rules, result: BlockResult): readonly string[] {
   const triggered = new Set(triggeredOutcomes(result));
-  const builtIn = SECURITY_OUTCOMES.filter((slug) => triggered.has(slug));
-  const declared = [...rules.keys()].filter((slug) => triggered.has(slug) && !SECURITY.has(slug));
-  const undeclared = [...triggered].filter((slug) => !SECURITY.has(slug) && !rules.has(slug));
-  return [...builtIn, ...declared, ...undeclared];
+  const handled = [...rules].filter(([slug, rule]) => triggered.has(slug) && rule.handler !== undefined);
+  return [
+    ...[...triggered].filter((slug) => rules.get(slug)?.handler === undefined),
+    ...handled.filter(([, rule]) => rule.prompt === undefined).map(([slug]) => slug),
+    ...handled.filter(([, rule]) => rule.prompt !== undefined).map(([slug]) => slug),
+  ];
 }
 
 /**

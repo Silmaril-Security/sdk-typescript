@@ -70,11 +70,24 @@ describe("outcome handlers behind a protected LangChain runnable", () => {
     expect(output.model.generations).toBe(1);
   });
 
+  it("transforms input chunks it cannot merge as the unprotected runnable does", async () => {
+    runtime(CLEAN);
+    const echo = RunnableLambda.from((input: boolean) => String(input));
+    const protectedEcho = await protectLangChainRunnable(firewall({ outcomes: { scraping: SCRAPING } }), echo);
+    const transformed = async (runnable: { transform: typeof echo.transform }) => {
+      const chunks: unknown[] = [];
+      for await (const chunk of runnable.transform((async function* () { yield true; yield false; })(), {})) chunks.push(chunk);
+      return chunks;
+    };
+
+    expect(await transformed(protectedEcho as never)).toEqual(await transformed(echo));
+  });
+
   it("refuses an unusable rule when the runnable is protected", async () => {
     const model = new CountingModel({ responses: ["model answer"] });
 
-    await expect(protectLangChainRunnable(firewall(), model, { outcomes: { constructor: SCRAPING } }))
-      .rejects.toThrow("not a usable custom outcome slug");
+    await expect(protectLangChainRunnable(firewall(), model, { outcomes: { Scraping: SCRAPING } }))
+      .rejects.toThrow("not a usable outcome slug");
   });
 
   it("returns a value a handler returns after next() as the reply", async () => {

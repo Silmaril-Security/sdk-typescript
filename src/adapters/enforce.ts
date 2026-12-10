@@ -126,6 +126,17 @@ export function createEnforcer(firewall: Firewall, options: MiddlewareOptions, p
   )();
 }
 
+export function toolInputOf(input: unknown): unknown {
+  if (typeof input !== "string") return input;
+  try {
+    const parsed: unknown = JSON.parse(input);
+    return typeof parsed === "object" && parsed !== null ? parsed : input;
+  } catch (error) {
+    if (error instanceof SyntaxError) return input;
+    throw error;
+  }
+}
+
 export function encodedLength(value: string): number {
   return new TextEncoder().encode(value).byteLength;
 }

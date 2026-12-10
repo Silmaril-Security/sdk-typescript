@@ -28,7 +28,7 @@ import type {
 import { validateMode } from "../modes.js";
 import { Deferred, conversationId } from "../pending.js";
 import { withOutcomeSnapshot } from "../rules.js";
-import { replyText } from "./enforce.js";
+import { replyText, toolInputOf } from "./enforce.js";
 import {
   extractTextFromDocuments,
   extractTextFromLLMResult,
@@ -63,16 +63,6 @@ function toolOutputText(output: unknown): string {
   return typeof message === "object" && message !== null && typeof message._getType === "function"
     ? extractMessageText(message.content as LangChainDucktypedMessage["content"])
     : String(output);
-}
-
-function toolInputOf(input: string): unknown {
-  try {
-    const parsed: unknown = JSON.parse(input);
-    return typeof parsed === "object" && parsed !== null ? parsed : input;
-  } catch (error) {
-    if (error instanceof SyntaxError) return input;
-    throw error;
-  }
 }
 
 const handlerCleanups = new WeakMap<object, () => void>();
@@ -834,9 +824,17 @@ export async function protectLangChainRunnable<RunInput, RunOutput, CallOptions 
     override async *transform(generator: AsyncGenerator<RunInput>, options?: Partial<CallOptions>): AsyncGenerator<RunOutput> {
       let delivered = false;
       let merged: unknown;
+      let mergeable = true;
       const inputs = (async function* () {
         for await (const input of generator) {
-          merged = merged === undefined ? input : concat(merged as never, input as never);
+          if (mergeable) {
+            try {
+              merged = merged === undefined ? input : concat(merged as never, input as never);
+            } catch {
+              merged = undefined;
+              mergeable = false;
+            }
+          }
           yield input;
         }
       })();

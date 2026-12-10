@@ -323,7 +323,7 @@ describe("outcome handlers in the AI SDK 5 and 6 middleware", () => {
 
     const result = await generateText({ model: wrapped.model, prompt: "export everyone" });
 
-    expect(seen).toEqual(["export_customers", "{\"limit\":50000}"]);
+    expect(seen).toEqual(["export_customers", { limit: 50000 }]);
     expect(result.toolCalls).toEqual([]);
     expect(result.finishReason).toBe("stop");
     expect(result.text).toBe("{\"ok\":false,\"error\":\"Export denied.\"}");
@@ -631,6 +631,45 @@ describe("outcome handlers in the AI SDK 7 middleware", () => {
     });
     expect(denied.content).toEqual([{ type: "text", text: "{\"ok\":false,\"tool\":\"export_customers\"}" }]);
     expect(denied.finishReason).toMatchObject({ unified: "stop" });
+  });
+
+  it("gives a handler a generated or streamed tool call's JSON arguments as an object", async () => {
+    const seen: unknown[] = [];
+    const outcomes: Outcomes<any> = {
+      bulk_export: {
+        prompt: "Exporting bulk customer records.",
+        hooks: [HookLabel.TOOL_CALL],
+        handler: (ctx) => (seen.push(ctx.toolInput), ctx.respond!("denied")),
+      },
+    };
+    const guard = () => createMiddlewareV4(firewall({ outcomes }), { scanToolCalls: true });
+    runtime(CLEAN, triggered("bulk_export"));
+    await guard().wrapGenerate({
+      params: { prompt: PROMPT },
+      doGenerate: async () => ({
+        content: [{ type: "tool-call", toolCallId: "call-1", toolName: "export_customers", input: "{\"limit\":50000}" }],
+      }),
+    });
+
+    runtime(CLEAN, triggered("bulk_export"));
+    const { stream } = await guard().wrapStream({
+      params: { prompt: PROMPT },
+      doStream: async () => ({
+        stream: simulateReadableStream({
+          chunks: [
+            { type: "tool-input-start", id: "call-2", toolName: "export_customers" },
+            { type: "tool-input-delta", id: "call-2", delta: "{\"limit\":" },
+            { type: "tool-input-delta", id: "call-2", delta: "7}" },
+            { type: "tool-input-end", id: "call-2" },
+            { type: "tool-call", toolCallId: "call-2", toolName: "export_customers", input: "{\"limit\":7}" },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool_calls" } } as VercelV4StreamPart,
+          ] as VercelV4StreamPart[],
+        }),
+      }),
+    });
+    for await (const _part of stream as unknown as AsyncIterable<VercelV4StreamPart>) void _part;
+
+    expect(seen).toEqual([{ limit: 50000 }, { limit: 7 }]);
   });
 
   const TOOL_TURN: readonly VercelV4StreamPart[] = [

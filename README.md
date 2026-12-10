@@ -98,7 +98,9 @@ string, and calls `/v2/classify` on the result.
 When `/v2/classify` answers 403, 404, or 405, the runtime may predate it: the
 SDK sends the same request to `/classify` and returns that response, success or
 error. A successful fallback is remembered on the client instance, so later
-calls go straight to `/classify`. Results from `/classify` carry the same
+calls go straight to `/classify`. A call that sends custom outcomes never falls
+back: it always calls `/v2/classify` and throws `OutcomesCompatibilityError`
+when that answers 403, 404, or 405. Results from `/classify` carry the same
 `action`, `source`, `outcome`, `governance`, and `modelId`, while `confidence`
 and `severity` are absent. A successful response without a `results` key is read
 the same way whichever path returned it, because an intermediary can route
@@ -340,8 +342,8 @@ Outcome taxonomy:
 ## Custom Outcomes
 
 A custom outcome is a rule you write in a sentence. The Firewall evaluates it
-beside the built-in security outcomes and reports every outcome that triggered
-in `result.outcomes`.
+beside the served model's built-in outcomes and reports every outcome that
+triggered in `result.outcomes`.
 
 ```ts
 const fw = new Firewall({
@@ -367,12 +369,16 @@ const fw = new Firewall({
 ```
 
 - A rule is a prompt string, or `{ prompt, hooks?, handler? }`. A slug matches
-  `^[a-z][a-z0-9_]{0,63}$` and is not a reserved name. A built-in security
-  outcome takes `{ hooks?, handler? }` and no prompt.
+  `^[a-z][a-z0-9_]{0,63}$`.
+- A rule without a prompt, `{ hooks?, handler }`, handles the served model's
+  built-in outcome of that name.
+- The deployment refuses a custom outcome whose slug is a built-in or default
+  outcome, and the SDK throws that refusal as `OutcomesCompatibilityError`.
 - Rules can be set on the client, on an adapter, and on one `classify()` or
   `protect()` call. Later layers add rules; a repeated slug replaces the earlier
-  rule in place. A rule that names `hooks` applies, and is sent, only on calls
-  with one of those hooks.
+  rule in place, but a rule without a prompt cannot replace a custom outcome
+  an earlier layer declares with one. A rule that names `hooks` applies, and is
+  sent, only on calls with one of those hooks.
 - Only `{ slug: prompt }` is sent to the Firewall. Hooks and handlers stay in
   your process.
 - `mode` stays on the client, the adapter, or the call. There is no mode per
@@ -380,9 +386,11 @@ const fw = new Firewall({
 
 ### Handlers
 
-In Block mode each triggered outcome's handler runs, built-in security outcomes
-first and then custom outcomes in the order you declared them. A rule without a
-handler blocks. A handler chooses one of three things:
+In Block mode an outcome without a handler, declared or not, blocks before any
+handler runs: a custom outcome whose rule has no handler, a built-in outcome
+without a rule, or a tenant default. Otherwise each triggered outcome's handler
+runs: rules without a prompt first, then custom outcomes, each in the order you
+declared them. A handler chooses one of three things:
 
 - `return next()` continues to the next triggered outcome and finally to the
   protected call. A handler that awaits `next()` and returns nothing also
@@ -411,9 +419,10 @@ in turn, so the decision holds unless a later check fails open; use
 `failOpen: false` where a block must be final.
 
 `ctx.toolInput` is set by the adapters that see a tool call: the Vercel AI SDK
-middleware, the Deep Agents middleware and the LangChain.js handler, which
-passes a tool's JSON arguments as an object. `protect()` leaves it undefined;
-the operation's arguments are already in your scope there.
+middleware, the Deep Agents middleware and the LangChain.js handler. Each gives
+a tool's JSON arguments as an object, and other input as it arrived.
+`protect()` leaves it undefined; the operation's arguments are already in your
+scope there.
 
 Handlers do not run in Warn or Shadow mode, and `classify()` never runs them. A
 governance block, or a model block that names no outcome, ends the call before
@@ -443,8 +452,12 @@ checked by the AI SDK 7 middleware.
 
 When a call sends custom outcomes and the deployment answers without evaluating
 them, or refuses them as invalid, the SDK throws `OutcomesCompatibilityError`
-instead of treating the answer as a pass. A deployment that serves only version
-1 of the classify API is never sent the outcomes. Fail-open adapters propagate
+instead of treating the answer as a pass, including a version 1 response from
+`/v2/classify`. A refusal is a 422 whose `detail`
+mentions an outcome, or lists an error located in `outcomes`. When
+`/v2/classify` answers 403, 404, or 405, the error's `cause` is that response;
+the call is not sent to `/classify`, and the next call tries `/v2/classify`
+again. Fail-open adapters propagate
 the error, and a background check in Shadow or Warn mode reports it through
 `flush()`, which rejects with it once for every caller waiting at that moment.
 
@@ -643,7 +656,8 @@ identity and does not change enforcement behavior.
   have been retried. Fail-open adapters propagate the compatibility error.
 
 - `OutcomesCompatibilityError`: thrown when a call sent custom outcomes and the
-  deployment did not evaluate them. Fail-open adapters propagate it.
+  deployment did not evaluate them or refused them. Fail-open adapters
+  propagate it.
 - `FirewallMiddlewareError`: thrown when an outcome handler calls `next()` with
   arguments, more than once, or after it returned; when the Vercel AI SDK
   middleware gets a value from a handler that is neither a string nor a reply

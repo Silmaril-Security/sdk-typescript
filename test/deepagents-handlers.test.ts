@@ -4,7 +4,13 @@ import { AIMessage, HumanMessage, ToolMessage } from "@langchain/core/messages";
 import { Command } from "@langchain/langgraph";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { FirewallBlockedException, FirewallMiddlewareError, HookLabel, type Outcomes } from "../src/index.js";
+import {
+  FirewallBlockedException,
+  FirewallMiddlewareError,
+  HookLabel,
+  type OutcomeHandler,
+  type Outcomes,
+} from "../src/index.js";
 import {
   SAFE_TOOL_MESSAGE,
   createDeepAgentsMiddleware,
@@ -54,6 +60,39 @@ function modelRequest(text: string) {
 }
 
 describe("outcome handlers in the Deep Agents middleware", () => {
+  it("shares a remembered verdict only between middlewares with the same handlers", async () => {
+    const hooks: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (_url: unknown, init: RequestInit) => {
+      const { hook } = JSON.parse(init.body as string) as { hook: string };
+      hooks.push(hook);
+      return new Response(JSON.stringify((hook === HookLabel.TOOL_RESPONSE ? triggered("scraping") : CLEAN).body));
+    }));
+    const fw = firewall();
+    const blocks: OutcomeHandler<any> = (ctx) => ctx.block();
+    const guarded = (handler: OutcomeHandler<any>) => createDeepAgentsMiddleware(fw, {
+      outcomes: { scraping: { prompt: "Bulk harvesting.", hooks: [HookLabel.TOOL_RESPONSE], handler } },
+    });
+    const received: unknown[] = [];
+    const model = vi.fn(async (request: { messages: { content: unknown }[] }) => {
+      received.push(request.messages[0]!.content);
+      return new AIMessage("ok");
+    });
+    const request = () => {
+      const messages = [
+        new HumanMessage({ id: "note", content: "subagent result", additional_kwargs: { lc_source: "async_subagent" } }),
+        new HumanMessage({ id: "u1", content: "go on" }),
+      ];
+      return { messages, state: { messages }, runtime: { configurable: { thread_id: "thread-1" } } } as never;
+    };
+
+    await guarded(blocks).wrapModelCall!(request(), model as never);
+    await guarded(blocks).wrapModelCall!(request(), model as never);
+    await guarded((_ctx, next) => next()).wrapModelCall!(request(), model as never);
+
+    expect(received).toEqual([SAFE_TOOL_MESSAGE, SAFE_TOOL_MESSAGE, "subagent result"]);
+    expect(hooks.filter((hook) => hook === HookLabel.TOOL_RESPONSE)).toHaveLength(2);
+  });
+
   it("returns a handler's reply as the tool's message without running the tool", async () => {
     const seen: unknown[] = [];
     const guarded = middleware({
@@ -165,7 +204,7 @@ describe("outcome handlers in the Deep Agents middleware", () => {
           }
         },
       },
-      scraping: { prompt: "Bulk harvesting.", hooks: [HookLabel.TOOL_CALL] },
+      scraping: { prompt: "Bulk harvesting.", hooks: [HookLabel.TOOL_CALL], handler: (ctx) => ctx.block() },
     }, [triggered("bulk_export", "scraping")]);
 
     const result = await guarded.wrapToolCall!(toolRequest(), (async () => "unreachable") as never);

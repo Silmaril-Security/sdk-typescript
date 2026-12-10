@@ -15,6 +15,7 @@ import {
   replyEnding,
   replyStream,
   replyText,
+  toolInputOf,
   withReply,
   type Check,
   type WrappedModel,
@@ -224,7 +225,7 @@ function resultChecks(result: VercelGenerateResult, scanOutput: boolean, scanToo
       hook: HookLabel.TOOL_CALL,
       toolName: typeof call.toolName === "string" ? call.toolName : undefined,
       toolCallId: typeof call.toolCallId === "string" ? call.toolCallId : undefined,
-      toolInput,
+      toolInput: toolInputOf(toolInput),
     });
   }
   return checks;

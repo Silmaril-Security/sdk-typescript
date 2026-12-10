@@ -231,7 +231,12 @@ function refusesOutcomes(error: unknown): error is SilmarilApiError {
   }
   try {
     const refusal: unknown = JSON.parse(error.body);
-    return isRecord(refusal) && typeof refusal.detail === "string" && refusal.detail.toLowerCase().includes("outcome");
+    if (!isRecord(refusal)) return false;
+    const { detail } = refusal;
+    return typeof detail === "string"
+      ? detail.toLowerCase().includes("outcome")
+      : Array.isArray(detail)
+        && detail.some((entry) => isRecord(entry) && Array.isArray(entry.loc) && entry.loc.includes("outcomes"));
   } catch {
     return false;
   }
@@ -244,6 +249,9 @@ export function blockResultsFromResponse(
   requestedReview?: ReviewLevel,
   outcomesSent = false,
 ): BlockResult[] {
+  if (outcomesSent && !(isRecord(body) && "results" in body)) {
+    throw new OutcomesCompatibilityError("the deployment answered with a version 1 response");
+  }
   verifyReviewAcknowledgement(isRecord(body) ? body.review : undefined, requestedReview);
   const { results, modes } = wireDecisions(body);
   if (!Array.isArray(results)) {
@@ -1041,7 +1049,6 @@ export class Firewall {
     // passed in.
     const body = JSON.stringify(payload);
     const outcomesSent = "outcomes" in payload;
-    const version1Body = outcomesSent ? JSON.stringify({ ...payload, outcomes: undefined }) : body;
     const decode = (response: unknown): BlockResult[] => blockResultsFromResponse(
       response,
       "texts" in payload ? payload.texts.length : 1,
@@ -1049,15 +1056,7 @@ export class Firewall {
       requestedReview,
       outcomesSent,
     );
-    const unevaluated = (cause?: unknown): OutcomesCompatibilityError => new OutcomesCompatibilityError(
-      "this deployment serves only version 1 of the classify API",
-      cause === undefined ? undefined : { cause },
-    );
-    if (this.version1Only && outcomesSent) {
-      throw unevaluated();
-    }
-    let unserved: unknown;
-    if (!this.version1Only) {
+    if (!this.version1Only || outcomesSent) {
       try {
         return decode(await this.postWithRetry(this.endpoints.version2, body, callerSignal));
       } catch (error) {
@@ -1070,14 +1069,16 @@ export class Firewall {
         if (!(error instanceof SilmarilApiError) || !VERSION_1_FALLBACK_STATUSES.has(error.status)) {
           throw error;
         }
-        unserved = error;
+        if (outcomesSent) {
+          throw new OutcomesCompatibilityError(
+            `version 2 of the classify API answered HTTP ${error.status}`,
+            { cause: error },
+          );
+        }
       }
     }
-    const results = decode(await this.postWithRetry(this.endpoints.version1, version1Body, callerSignal));
+    const results = decode(await this.postWithRetry(this.endpoints.version1, body, callerSignal));
     this.version1Only = true;
-    if (outcomesSent) {
-      throw unevaluated(unserved);
-    }
     return results;
   }
 

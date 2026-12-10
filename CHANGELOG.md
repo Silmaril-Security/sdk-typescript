@@ -8,12 +8,17 @@
 - Add outcome handlers. In Block mode `protect()` and the Vercel AI SDK,
   LangChain.js and Deep Agents adapters run each triggered outcome's
   `(ctx, next)` handler, which can continue, replace the result, or throw.
-  Handlers run built-in outcomes first, then custom outcomes as declared.
+  An outcome without a handler, declared or not, blocks before any handler
+  runs. Otherwise handlers run rules without a prompt, which handle the served
+  model's built-in outcomes, first, then custom outcomes, each as declared.
   `ctx.respond(content)` builds an adapter's own reply, and an adapter sends
   any other returned value through it. A handler that returns nothing without
   calling `next()` leaves the block standing.
+- A slug is checked only for its shape. The deployment decides which slugs
+  clash with its built-in and default outcomes.
 - Add `OutcomesCompatibilityError`, thrown when custom outcomes were sent and
-  the deployment did not evaluate them, and `FirewallMiddlewareError`.
+  the deployment did not evaluate or refused them, and `FirewallMiddlewareError`.
+  A call with custom outcomes never falls back to `/classify`.
 - `flush()` can now reject: it rejects with the `OutcomesCompatibilityError` of
   a background check that sent custom outcomes to a deployment that did not
   evaluate them.

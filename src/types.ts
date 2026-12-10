@@ -50,7 +50,7 @@ export interface BlockResult {
   readonly confidence?: Confidence;
   readonly severity?: Severity;
   readonly outcome?: string;
-  /** Every outcome that triggered: built-in security outcomes first, then custom outcomes in declaration order. */
+  /** Every outcome that triggered: built-in outcomes first, then custom outcomes in declaration order. */
   readonly outcomes?: readonly string[];
   readonly governance?: GovernanceDecision;
   readonly modelId?: string;
@@ -100,11 +100,11 @@ export type OutcomeHandler<TResult = unknown> = (
 ) => PromiseLike<TResult | void> | TResult | void;
 
 export interface OutcomeRule<TResult = unknown> {
-  /** What the outcome means. Required for a custom outcome; not allowed on a built-in security outcome. */
+  /** What a custom outcome means. A rule without one handles the served model's built-in outcome of that name. */
   prompt?: string;
   /** Limits the rule to calls with one of these hooks. `unknown` is not a hook a rule can name. */
   hooks?: readonly Exclude<HookLabel, "unknown">[];
-  /** Defaults to `(ctx) => ctx.block()`. */
+  /** Required without a prompt. Defaults to `(ctx) => ctx.block()`. */
   handler?: OutcomeHandler<TResult>;
 }
 
