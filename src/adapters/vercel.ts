@@ -68,6 +68,7 @@ interface WrapStreamArgs<
 
 interface StreamPart {
   type?: string;
+  id?: string;
   textDelta?: string;
   delta?: string;
 }
@@ -383,6 +384,16 @@ export function createMiddleware(
               parts.forEach((chunk) => controller.enqueue(chunk));
             } catch (err) {
               if (err instanceof FirewallBlockedException) {
+                const unstarted = new Set(release.flatMap((chunk) => {
+                  const part = chunk as StreamPart;
+                  return part?.type === "text-start" ? [part.id] : [];
+                }));
+                for (const chunk of release) {
+                  const part = chunk as StreamPart;
+                  if (part?.type === "finish" || (part?.type === "text-end" && !unstarted.has(part.id))) {
+                    controller.enqueue(chunk);
+                  }
+                }
                 controller.enqueue({ type: "error", error: err });
                 return;
               }

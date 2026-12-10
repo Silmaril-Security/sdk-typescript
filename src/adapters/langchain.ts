@@ -1,7 +1,12 @@
 // Copyright (c) 2024-2025 Silmaril Security Inc. All rights reserved.
 // PROPRIETARY AND CONFIDENTIAL
 
-import type { Runnable, RunnableBinding as RunnableBindingType, RunnableConfig } from "@langchain/core/runnables";
+import type {
+  Runnable,
+  RunnableBatchOptions,
+  RunnableBinding as RunnableBindingType,
+  RunnableConfig,
+} from "@langchain/core/runnables";
 import type { Serialized } from "@langchain/core/load/serializable";
 import type { BaseTracer as BaseTracerType, Run } from "@langchain/core/tracers/base";
 import type { BaseCallbackHandler } from "@langchain/core/callbacks/base";
@@ -136,6 +141,7 @@ async function buildLangChainHandler(
   firewall: Firewall, options: LangChainAdapterOptions,
   boundIdentity?: { threadId: string | undefined; signal?: AbortSignal | undefined },
   hold?: Deferred,
+  native = false,
 ): Promise<BaseCallbackHandler> {
   rejectConversationOptions(options);
   const { ensureConfig } = await import("@langchain/core/runnables");
@@ -216,6 +222,7 @@ async function buildLangChainHandler(
     hookLabel: HookLabel,
     runId: string,
     request: ClassifyOptions,
+    answers: boolean,
     toolName?: string,
     toolInput?: unknown,
   ): Promise<boolean> => {
@@ -240,7 +247,7 @@ async function buildLangChainHandler(
         throw blocked();
       },
       respond: (content: unknown) => {
-        if (hold === undefined) throw blocked();
+        if (!answers) throw blocked();
         return new OutcomeReply(blocked(), content);
       },
     }, async () => undefined);
@@ -248,7 +255,7 @@ async function buildLangChainHandler(
       throw returned;
     }
     if (returned !== undefined) {
-      throw hold === undefined ? blocked() : new OutcomeReply(blocked(), returned);
+      throw answers ? new OutcomeReply(blocked(), returned) : blocked();
     }
     return result.action === "allow" || (requestedMode ?? result.mode ?? "block") !== "block";
   };
@@ -260,6 +267,7 @@ async function buildLangChainHandler(
     request: ClassifyOptions,
     toolName: string | undefined,
     queue: (call: () => Promise<BlockResult>) => Promise<BlockResult>,
+    answers: boolean,
     toolInput?: unknown,
   ): Promise<boolean> => {
     let result: BlockResult;
@@ -275,7 +283,7 @@ async function buildLangChainHandler(
       logger("classification failed, allowing prompt through", err);
       return false;
     }
-    return report(result, text, hookLabel, runId, request, toolName, toolInput);
+    return report(result, text, hookLabel, runId, request, answers, toolName, toolInput);
   };
 
   const settle = (runId: string): Promise<void> => deferred.join(threads.root(runId));
@@ -304,6 +312,7 @@ async function buildLangChainHandler(
   const classify = async (
     text: string, hook: HookLabel, runId: string, toolName?: string, onAllowed?: () => void, toolInput?: unknown,
   ): Promise<void> => {
+    const answers = hold !== undefined && (native || threads.root(runId) === runId);
     const request: ClassifyOptions = {
       hook,
       metadata: {
@@ -318,7 +327,7 @@ async function buildLangChainHandler(
     const check = async (
       queue: (call: () => Promise<BlockResult>) => Promise<BlockResult> = (call) => call(),
     ): Promise<void> => {
-      if (await classifyEvent(text, hook, runId, request, toolName, queue, toolInput)) onAllowed?.();
+      if (await classifyEvent(text, hook, runId, request, toolName, queue, answers, toolInput)) onAllowed?.();
     };
     const queued = (call: () => Promise<BlockResult>): Promise<BlockResult> =>
       firewall.pending.submit(call, conversation);
@@ -684,9 +693,9 @@ function isTool(runnable: unknown): boolean {
     && candidate.lc_namespace[1] === "tools" && "schema" in candidate && typeof candidate._call === "function";
 }
 
-function isChatModel(runnable: unknown): boolean {
+function modelType(runnable: unknown): unknown {
   const model = runnable as { _modelType?: unknown };
-  return typeof model._modelType === "function" && model._modelType() === "base_chat_model";
+  return typeof model._modelType === "function" ? model._modelType() : undefined;
 }
 
 interface ToolCallIdentity {
@@ -719,11 +728,12 @@ export async function protectLangChainRunnable<RunInput, RunOutput, CallOptions 
   const options = withOutcomeSnapshot(adapterOptions);
   rejectConversationOptions(options);
   firewall.rules(undefined, options.outcomes);
-  const { RunnableBinding, RunnableRetry, ensureConfig, mergeConfigs } = await import("@langchain/core/runnables");
+  const { Runnable: BaseRunnable, RunnableBinding, RunnableRetry, ensureConfig, mergeConfigs } = await import("@langchain/core/runnables");
   const { IterableReadableStream, concat } = await import("@langchain/core/utils/stream");
   const { AIMessage, AIMessageChunk, ToolMessage, isBaseMessage } = await import("@langchain/core/messages");
   const inner = answering(runnable, RunnableBinding.isRunnableBinding);
-  const chatModel = isChatModel(inner);
+  const chatModel = modelType(inner) === "base_chat_model";
+  const llm = modelType(inner) === "base_llm";
   const tool = isTool(inner);
   const toolName = tool ? (inner as { name?: string }).name : undefined;
   const replied = (error: unknown, text: (content: string) => unknown, call?: ToolCallIdentity): RunOutput => {
@@ -755,7 +765,7 @@ export async function protectLangChainRunnable<RunInput, RunOutput, CallOptions 
     const handler = await buildLangChainHandler(firewall, options, {
       threadId: validThreadId(effective.configurable?.thread_id),
       signal: effective.signal,
-    }, new Deferred());
+    }, new Deferred(), chatModel || llm || tool);
     return { callbacks: [handler] };
   }];
   // Upstream withConfig/withRetry reconstruct a binding without its factories.
@@ -787,6 +797,28 @@ export async function protectLangChainRunnable<RunInput, RunOutput, CallOptions 
       } finally {
         scoped.dispose();
       }
+    }
+    override batch(
+      inputs: RunInput[],
+      options?: Partial<CallOptions> | Partial<CallOptions>[],
+      batchOptions?: RunnableBatchOptions & { returnExceptions?: false },
+    ): Promise<RunOutput[]>;
+    override batch(
+      inputs: RunInput[],
+      options?: Partial<CallOptions> | Partial<CallOptions>[],
+      batchOptions?: RunnableBatchOptions & { returnExceptions: true },
+    ): Promise<(RunOutput | Error)[]>;
+    override batch(
+      inputs: RunInput[],
+      options?: Partial<CallOptions> | Partial<CallOptions>[],
+      batchOptions?: RunnableBatchOptions,
+    ): Promise<(RunOutput | Error)[]>;
+    override batch(
+      inputs: RunInput[],
+      options?: Partial<CallOptions> | Partial<CallOptions>[],
+      batchOptions?: RunnableBatchOptions,
+    ): Promise<(RunOutput | Error)[]> {
+      return BaseRunnable.prototype.batch.call(this, inputs, options, batchOptions);
     }
     override async stream(input: RunInput, options?: Partial<CallOptions>) {
       const scoped = await this.scopedConfig(ensureConfig(options as RunnableConfig | undefined), this.kwargs);
@@ -822,6 +854,7 @@ export async function protectLangChainRunnable<RunInput, RunOutput, CallOptions 
       yield* stream;
     }
     override async *transform(generator: AsyncGenerator<RunInput>, options?: Partial<CallOptions>): AsyncGenerator<RunOutput> {
+      const scoped = await this.scopedConfig(ensureConfig(options as RunnableConfig | undefined), this.kwargs);
       let delivered = false;
       let merged: unknown;
       let mergeable = true;
@@ -839,13 +872,15 @@ export async function protectLangChainRunnable<RunInput, RunOutput, CallOptions 
         }
       })();
       try {
-        for await (const next of super.transform(inputs, options)) {
+        for await (const next of withheld(this.bound.transform(inputs, scoped.config), scoped.holds)) {
           delivered = true;
           yield next;
         }
       } catch (error) {
         if (delivered) throw error;
         yield replied(error, (content) => new AIMessageChunk(content), toolCallOf(merged, options));
+      } finally {
+        scoped.dispose();
       }
     }
     override withConfig(config: Partial<CallOptions>) {

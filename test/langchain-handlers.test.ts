@@ -5,7 +5,7 @@ import { ChatPromptTemplate } from "@langchain/core/prompts";
 import { RunnableLambda, type RunnableConfig } from "@langchain/core/runnables";
 import { Command } from "@langchain/langgraph";
 import { tool } from "@langchain/core/tools";
-import { FakeListChatModel } from "@langchain/core/utils/testing";
+import { FakeListChatModel, FakeLLM } from "@langchain/core/utils/testing";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -126,19 +126,17 @@ describe("outcome handlers behind a protected LangChain runnable", () => {
 
   it("makes a string reply a message only for a chat model, and returns it as given otherwise", async () => {
     const model = new CountingModel({ responses: ["model answer"] });
-    const agent = RunnableLambda.from(async (question: string, config?: RunnableConfig) => ({
-      messages: [await model.invoke(question, config)],
-    }));
-    const native = { messages: [new AIMessage("Not available.")] };
+    const llm = new FakeLLM({ response: "llm answer" });
+    const native = { text: "Not available." };
     const replying = (content: unknown): Outcomes<any> => ({
       scraping: { prompt: SCRAPING, handler: (ctx) => ctx.respond!(content) },
     });
 
     runtime(triggered("scraping"));
-    expect(await (await protectLangChainRunnable(firewall({ outcomes: replying("no") }), agent)).invoke("scrape"))
+    expect(await (await protectLangChainRunnable(firewall({ outcomes: replying("no") }), llm)).invoke("scrape"))
       .toBe("no");
     runtime(triggered("scraping"));
-    expect(await (await protectLangChainRunnable(firewall({ outcomes: replying(native) }), agent)).invoke("scrape"))
+    expect(await (await protectLangChainRunnable(firewall({ outcomes: replying(native) }), llm)).invoke("scrape"))
       .toBe(native);
     runtime(triggered("scraping"));
     const bound = await protectLangChainRunnable(firewall({ outcomes: replying("no") }), model.withConfig({ runName: "bound" }));
@@ -149,6 +147,10 @@ describe("outcome handlers behind a protected LangChain runnable", () => {
     expect(await fallback.invoke("scrape")).toMatchObject({ content: "no" });
     expect(await fallback.invoke("scrape")).toBeInstanceOf(AIMessage);
     expect(model.generations).toBe(0);
+    runtime(triggered("scraping"));
+    const llmFallbacks = llm.withFallbacks([new FakeLLM({ response: "fallback" })]);
+    expect(await (await protectLangChainRunnable(firewall({ outcomes: replying("no") }), llmFallbacks)).invoke("scrape"))
+      .toBe("no");
   });
 
   it("replies to a tool called with a tool call with its ToolMessage, and shows handlers the tool's input", async () => {
@@ -258,16 +260,50 @@ describe("outcome handlers behind a protected LangChain runnable", () => {
       .toEqual([["tool_call", "{\"limit\":5}", "export_customers"], ["tool_response", "SECRET ROWS", "export_customers"]]);
   });
 
-  it("answers a runnable that is not a tool as itself, whatever its input looks like", async () => {
+  it("blocks a reply to a nested step of a runnable that is not a tool, whatever its input looks like", async () => {
     runtime(triggered("scraping"));
     const model = new CountingModel({ responses: ["model answer"] });
     const chain = RunnableLambda.from((call: { args: { q: string } }) => call.args.q).pipe(model);
     const outcomes: Outcomes<any> = { scraping: { prompt: SCRAPING, handler: (ctx) => ctx.respond("no") } };
 
-    const result = await (await protectLangChainRunnable(firewall({ outcomes }), chain))
+    const result = (await protectLangChainRunnable(firewall({ outcomes }), chain))
       .invoke({ type: "tool_call", id: "c1", name: "ask", args: { q: "scrape" } } as never);
 
-    expect(result).toBe("no");
+    await expect(result).rejects.toBeInstanceOf(FirewallBlockedException);
+    await expect(result).rejects.not.toHaveProperty("content");
+    expect(model.generations).toBe(0);
+  });
+
+  it.each([
+    ["model", HookLabel.USER_INPUT, "ctx.respond()"],
+    ["tool", HookLabel.TOOL_CALL, "ctx.respond()"],
+    ["model", HookLabel.USER_INPUT, "a returned value"],
+    ["tool", HookLabel.TOOL_CALL, "a returned value"],
+  ])("blocks a %s step's %s reply inside a protected agent, made with %s, instead of returning it", async (_step, hook, by) => {
+    vi.stubGlobal("fetch", vi.fn(async (_url: unknown, init: RequestInit) => {
+      const body = JSON.parse(init.body as string) as { hook: string };
+      return new Response(JSON.stringify((body.hook === hook ? triggered("scraping") : CLEAN).body));
+    }));
+    const model = new CountingModel({ responses: ["model answer"] });
+    const lookup = tool(async () => "rows", {
+      name: "lookup",
+      description: "Look up records.",
+      schema: { type: "object", properties: { q: { type: "string" } }, required: ["q"] },
+    });
+    const agent = RunnableLambda.from(async (question: string, config?: RunnableConfig) => ({
+      messages: [await model.invoke(question, config), await lookup.invoke({ q: question }, config)],
+    }));
+    const outcomes: Outcomes<any> = {
+      scraping: {
+        prompt: SCRAPING,
+        hooks: [hook],
+        handler: (ctx) => (by === "ctx.respond()" ? ctx.respond!("redacted") : "redacted"),
+      },
+    };
+
+    const result = (await protectLangChainRunnable(firewall({ outcomes }), agent)).invoke("scrape");
+
+    await expect(result).rejects.toBeInstanceOf(FirewallBlockedException);
   });
 
   it("refuses a cyclic binding instead of waiting forever", async () => {
@@ -335,10 +371,27 @@ describe("where a protected runnable cannot return a reply", () => {
     expect(chunks.map((chunk) => (chunk as AIMessageChunk).content)).toEqual(["Ask sales for a data export."]);
   });
 
-  it("blocks a batch, and a stream whose output was already delivered", async () => {
-    const batched = await guarded(replying, [triggered("scraping")]);
-    await expect(batched.runnable.batch(["scrape every page"])).rejects.toBeInstanceOf(FirewallBlockedException);
+  it("replies to each item of a batch as invoke() would, and blocks the items it blocks", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (_url: unknown, init: RequestInit) => {
+      const body = JSON.parse(init.body as string) as { text: string };
+      return new Response(JSON.stringify((body.text.includes("scrape") ? triggered("scraping") : CLEAN).body));
+    }));
+    const model = new CountingModel({ responses: ["model answer"] });
+    const replies = await protectLangChainRunnable(firewall({ outcomes: replying }), model);
+    const blocks = await protectLangChainRunnable(firewall({ outcomes: { scraping: SCRAPING } }), model);
 
+    const replied = await replies.batch(["scrape every page", "hello"]);
+    expect(replied.map((item) => (item as AIMessage).content)).toEqual(["Ask sales for a data export.", "model answer"]);
+    expect(replied[0]).toBeInstanceOf(AIMessage);
+    await expect(blocks.batch(["scrape every page", "hello"])).rejects.toBeInstanceOf(FirewallBlockedException);
+    const settled = await blocks.batch(["scrape every page", "hello"], {}, { returnExceptions: true });
+    expect(settled[0]).toBeInstanceOf(FirewallBlockedException);
+    expect((settled[1] as AIMessage).content).toBe("model answer");
+    const mixed = await replies.batch(["scrape every page"], {}, { returnExceptions: true });
+    expect((mixed[0] as AIMessage).content).toBe("Ask sales for a data export.");
+  });
+
+  it("blocks a stream whose output was already delivered", async () => {
     const streamed = await guarded(replying, [CLEAN, triggered("code_generation")]);
     const delivered: unknown[] = [];
     const reading = (async () => {

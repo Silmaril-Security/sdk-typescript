@@ -82,6 +82,16 @@ describe("outcome handlers in the AI SDK 5 and 6 middleware", () => {
     expect(wrapped.calls).toHaveLength(1);
   });
 
+  it("sends a reply JSON cannot serialize as its text", async () => {
+    const wrapped = guarded(answering([{ type: "text", text: "model answer" }]), {
+      scraping: { prompt: "Bulk harvesting.", handler: (ctx) => ctx.respond!({ id: 1n }) },
+    }, [triggered("scraping")]);
+
+    const result = await generateText({ model: wrapped.model, prompt: "scrape every page" });
+
+    expect(result.text).toBe("[object Object]");
+  });
+
   it("keeps the block when a handler only has side effects", async () => {
     const audited: string[] = [];
     const model = answering([{ type: "text", text: "model answer" }]);
@@ -376,12 +386,56 @@ describe("streamed output held for a rule that applies to it", () => {
     expect(texts(seen)).toEqual(["def ", "f(): ..."]);
   });
 
-  it("delivers none of the text when the rule blocks", async () => {
+  it("delivers none of the text when the rule blocks, but ends the text it started and the turn", async () => {
     const seen = await parts(streaming("def ", "f(): ..."), rule(), [CLEAN, triggered("code_generation")]);
 
     expect(texts(seen)).toEqual([]);
-    expect(seen.map((part) => part.type)).toEqual(["stream-start", "text-start", "error"]);
-    expect((seen[2] as { error: unknown }).error).toBeInstanceOf(FirewallBlockedException);
+    expect(seen.map((part) => part.type)).toEqual(["stream-start", "text-start", "text-end", "finish", "error"]);
+    expect((seen[4] as { error: unknown }).error).toBeInstanceOf(FirewallBlockedException);
+
+    const later = new MockLanguageModelV3({
+      doStream: async () => ({
+        stream: simulateReadableStream({
+          chunks: [
+            { type: "stream-start", warnings: [] },
+            { type: "text-start", id: "t1" },
+            { type: "text-delta", id: "t1", delta: "def " },
+            { type: "text-end", id: "t1" },
+            { type: "text-start", id: "t2" },
+            { type: "text-delta", id: "t2", delta: "f(): ..." },
+            { type: "text-end", id: "t2" },
+            { type: "tool-call", toolCallId: "call-1", toolName: "run", input: "{}" },
+            { type: "finish", finishReason: STOP, usage: USAGE },
+          ] as LanguageModelV3StreamPart[],
+        }),
+      }),
+    });
+    const ended = await parts(later, rule(), [CLEAN, triggered("code_generation")]);
+    expect(ended.map((part) => [part.type, (part as { id?: string }).id])).toEqual([
+      ["stream-start", undefined],
+      ["text-start", "t1"],
+      ["text-end", "t1"],
+      ["finish", undefined],
+      ["error", undefined],
+    ]);
+  });
+
+  it("finishes a streamText call whose output the rule blocks, without its text", async () => {
+    const wrapped = guarded(streaming("def ", "f(): ..."), rule(), [CLEAN, triggered("code_generation")]);
+    const errors: unknown[] = [];
+
+    const result = streamText({ model: wrapped.model, prompt: "write it", onError: ({ error }) => { errors.push(error); } });
+    const types: string[] = [];
+    let text = "";
+    for await (const part of result.fullStream) {
+      types.push(part.type);
+      if (part.type === "text-delta") text += (part as { text?: string; textDelta?: string }).text ?? (part as { textDelta?: string }).textDelta ?? "";
+    }
+
+    expect(text).toBe("");
+    expect(types).toContain("finish");
+    expect(await result.finishReason).toBe("stop");
+    expect(errors.some((error) => error instanceof FirewallBlockedException)).toBe(true);
   });
 
   it("delivers a handler's reply as the only text", async () => {

@@ -22,6 +22,9 @@
 - `flush()` can now reject: it rejects with the `OutcomesCompatibilityError` of
   a background check that sent custom outcomes to a deployment that did not
   evaluate them.
+- `protectLangChainRunnable` returns a handler's reply from `invoke()`, `stream()`
+  and each item of `batch()`. A reply to a step nested inside a protected
+  runnable that is neither a chat model nor a tool blocks instead.
 - The Vercel AI SDK middleware now aborts a model call started beside an input
   check when that check blocks, replies, or fails. The AI SDK 5 and 6 middleware
   holds streamed text for its verdict when a rule applies to `llm_output`.

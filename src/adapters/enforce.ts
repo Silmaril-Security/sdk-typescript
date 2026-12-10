@@ -154,7 +154,12 @@ export function estimatedPartSize(part: unknown, maximum: number): number {
 
 /** The text of a handler's reply: a string as written, anything else as JSON. */
 export function replyText(content: unknown): string {
-  return typeof content === "string" ? content : JSON.stringify(content) ?? String(content);
+  if (typeof content === "string") return content;
+  try {
+    return JSON.stringify(content) ?? String(content);
+  } catch {
+    return String(content);
+  }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

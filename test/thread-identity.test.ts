@@ -552,6 +552,27 @@ describe("protected native LangChain runnable", () => {
     expect(observed.every((handler) => handler.runMap.size === 0 && handler.runTreeMap.size === 0)).toBe(true);
   });
 
+  it("cleans invocation handlers when a piped stream is closed early", async () => {
+    const { firewall } = recordingFirewall();
+    const underlying = echoModel();
+    const observed: Array<{ runMap: Map<string, unknown>; runTreeMap: Map<string, unknown> }> = [];
+    const original = underlying.transform.bind(underlying);
+    vi.spyOn(underlying, "transform").mockImplementation((generator, config) => {
+      const callbacks = config?.callbacks;
+      for (const handler of Array.isArray(callbacks) ? callbacks : callbacks?.handlers ?? []) {
+        if ("runMap" in handler) observed.push(handler as unknown as typeof observed[number]);
+      }
+      return original(generator, config);
+    });
+    const chain = RunnableLambda.from((text: string) => text).pipe(await protectLangChainRunnable(firewall, underlying));
+    for (let i = 0; i < 3; i++) {
+      const stream = await chain.stream("private prompt", { configurable: { thread_id: `thread-${i}` } });
+      for await (const _chunk of stream) break;
+    }
+    expect(observed).toHaveLength(3);
+    expect(observed.every((handler) => handler.runMap.size === 0 && handler.runTreeMap.size === 0)).toBe(true);
+  });
+
   it("retains protection through withConfig, retry and streaming", async () => {
     const { firewall, calls } = recordingFirewall();
     const model = await protectLangChainRunnable(firewall, echoModel(), { hooks: ALL_HOOKS });
