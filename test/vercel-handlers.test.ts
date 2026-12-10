@@ -351,6 +351,30 @@ describe("outcome handlers in the AI SDK 5 and 6 middleware", () => {
     expect(await result.finishReason).toBe("stop");
     expect(model.doStreamCalls).toHaveLength(0);
   });
+
+  it("leaves no unhandled rejection when a parallel prompt cannot be read and the model call then fails", async () => {
+    runtime(CLEAN);
+    const unhandled: unknown[] = [];
+    const record = (reason: unknown): void => { unhandled.push(reason); };
+    process.on("unhandledRejection", record);
+    try {
+      const middleware = createMiddleware(firewall(), { parallel: true });
+      const params = await middleware.transformParams({ params: { prompt: [{ content: "no role" }] } as never });
+      const failing = middleware.wrapGenerate({
+        params,
+        doGenerate: async (): Promise<never> => {
+          (params as { abortSignal: AbortSignal }).abortSignal.throwIfAborted();
+          return new Promise<never>(() => undefined);
+        },
+      });
+
+      await expect(failing).rejects.toBeInstanceOf(TypeError);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", record);
+    }
+  });
 });
 
 describe("streamed output held for a rule that applies to it", () => {

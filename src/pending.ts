@@ -231,6 +231,7 @@ export async function alongside<T>(
       if (!decided) reject(error);
     }))
     : new Promise<never>(() => undefined);
+  failed.catch(() => undefined);
   const drop = (reason: unknown): void => {
     if (running === undefined) return;
     abort(reason);

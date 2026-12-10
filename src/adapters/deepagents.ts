@@ -346,12 +346,12 @@ function isBlockedToolMessage(message: BaseMessage): boolean {
     && message.additional_kwargs?.silmarilBlocked === BLOCKED_TOOL_MARKER;
 }
 
-function rewriteInPlace(message: AIMessage, content: AIMessage["content"]): void {
+function rewriteInPlace(message: AIMessage, turn: AIMessage): void {
   const { tool_calls: _toolCalls, function_call: _functionCall, ...additional_kwargs } = message.additional_kwargs ?? {};
   const safe = {
-    content,
-    tool_calls: [],
-    invalid_tool_calls: [],
+    content: turn.content,
+    tool_calls: turn.tool_calls ?? [],
+    invalid_tool_calls: turn.invalid_tool_calls ?? [],
     additional_kwargs,
     ...("tool_call_chunks" in message ? { tool_call_chunks: [] } : {}),
   };
@@ -546,7 +546,14 @@ export function createDeepAgentsMiddleware(firewall: Firewall, middlewareOptions
       const running = racesModel ? Promise.resolve().then(() => handler(firstRequest)) : undefined;
       running?.catch(() => undefined);
       const inputDecision = checksInput ? await classify(textOf(latestUser), HookLabel.USER_INPUT, conversationId) : undefined;
-      if (inputDecision?.enforce) return modelReply(inputDecision);
+      if (inputDecision?.enforce) {
+        const reply = modelReply(inputDecision);
+        if (reply instanceof Command && running !== undefined) {
+          const raced = await running.then((result) => result, () => undefined);
+          if (AIMessage.isInstance(raced)) rewriteInPlace(raced, new AIMessage(SAFE_OUTPUT_MESSAGE));
+        }
+        return reply;
+      }
       if (inputDecision !== undefined) rememberAllowed(inputKey, inputDecision);
       let changed = false;
       for (const { index, key, decision } of notifications) {
@@ -578,11 +585,14 @@ export function createDeepAgentsMiddleware(firewall: Firewall, middlewareOptions
         ? await running.then((result) => result, () => undefined)
         : undefined;
       const withState = (final: AIMessage | Command, raw: unknown): AIMessage | Command => {
+        if (final instanceof Command && final !== raw && AIMessage.isInstance(raw)) {
+          rewriteInPlace(raw, new AIMessage(SAFE_OUTPUT_MESSAGE));
+        }
         if (replacements.length === 0) return final;
         if (final instanceof Command && final !== raw) return withReplacements(final, replacements);
         if (!AIMessage.isInstance(final) || final === raw) return new Command({ update: { messages: replacements } });
         if (AIMessage.isInstance(raw)) {
-          rewriteInPlace(raw, final.content);
+          rewriteInPlace(raw, final);
           return new Command({ update: { messages: replacements } });
         }
         return new Command({ update: { messages: [...replacements, final] } });
