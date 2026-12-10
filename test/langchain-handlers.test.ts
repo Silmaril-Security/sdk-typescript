@@ -5,6 +5,7 @@ import { ChatPromptTemplate } from "@langchain/core/prompts";
 import { RunnableLambda, type RunnableConfig } from "@langchain/core/runnables";
 import { Command } from "@langchain/langgraph";
 import { tool } from "@langchain/core/tools";
+import { concat } from "@langchain/core/utils/stream";
 import { FakeListChatModel, FakeLLM } from "@langchain/core/utils/testing";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -83,6 +84,21 @@ describe("outcome handlers behind a protected LangChain runnable", () => {
     expect(await transformed(protectedEcho as never)).toEqual(await transformed(echo));
   });
 
+  it("transforms input chunks whose own merge fails as the unprotected runnable does", async () => {
+    runtime(CLEAN);
+    const echo = RunnableLambda.from((input: { id: number }) => String(input.id));
+    const protectedEcho = await protectLangChainRunnable(firewall({ outcomes: { scraping: SCRAPING } }), echo);
+    const chunk = (id: number) => ({ id, concat: () => { throw new Error("chunk store unavailable"); } });
+    const transformed = async (runnable: { transform: typeof echo.transform }) => {
+      const chunks: unknown[] = [];
+      for await (const output of runnable.transform((async function* () { yield chunk(1); yield chunk(2); })(), {})) chunks.push(output);
+      return chunks;
+    };
+
+    expect(await transformed(protectedEcho)).toEqual(await transformed(echo));
+    expect(await transformed(echo)).toEqual(["2"]);
+  });
+
   it("refuses an unusable rule when the runnable is protected", async () => {
     const model = new CountingModel({ responses: ["model answer"] });
 
@@ -124,7 +140,7 @@ describe("outcome handlers behind a protected LangChain runnable", () => {
     expect((result as AIMessage).content).toBe("model answer");
   });
 
-  it("makes a string reply a message only for a chat model, and returns it as given otherwise", async () => {
+  it("makes a reply a message only for a chat model, and returns it as given otherwise", async () => {
     const model = new CountingModel({ responses: ["model answer"] });
     const llm = new FakeLLM({ response: "llm answer" });
     const native = { text: "Not available." };
@@ -342,6 +358,69 @@ describe("outcome handlers behind a protected LangChain runnable", () => {
     expect(chunks).toHaveLength(1);
     expect(chunks[0]).toBeInstanceOf(AIMessageChunk);
     expect((chunks[0] as AIMessageChunk).content).toBe("Ask sales for a data export.");
+  });
+
+  it("makes a reply that is not text a chat model's message from invoke() and its chunk from stream() and transform()", async () => {
+    const native = { text: "Not available." };
+    const own = new AIMessage({ content: "Routed to a human.", id: "own" });
+    const replying = (content: unknown): Outcomes<any> => ({
+      scraping: { prompt: SCRAPING, handler: (ctx) => ctx.respond!(content) },
+    });
+    const replies = async (content: unknown) => (await guarded(replying(content), [triggered("scraping")])).runnable;
+    const collect = async (chunks: AsyncIterable<unknown>) => {
+      const collected: unknown[] = [];
+      for await (const chunk of chunks) collected.push(chunk);
+      return collected;
+    };
+    const question = async function* () { yield "scrape "; yield "every page"; };
+
+    const invoked = await (await replies(native)).invoke("scrape every page");
+    expect(invoked).toBeInstanceOf(AIMessage);
+    expect((invoked as AIMessage).content).toBe(JSON.stringify(native));
+    expect(await (await replies(own)).invoke("scrape every page")).toBe(own);
+
+    for (const [content, text] of [[native, JSON.stringify(native)], [own, "Routed to a human."]] as const) {
+      for (const chunks of [
+        await collect(await (await replies(content)).stream("scrape every page")),
+        await collect((await replies(content)).transform(question(), {})),
+      ]) {
+        expect(chunks).toHaveLength(1);
+        expect(chunks[0]).toBeInstanceOf(AIMessageChunk);
+        expect((concat(new AIMessageChunk(""), chunks[0] as AIMessageChunk) as AIMessageChunk).content).toBe(text);
+      }
+    }
+    const chunk = new AIMessageChunk({ content: "Routed.", id: "own-chunk" });
+    expect(await collect(await (await replies(chunk)).stream("scrape every page"))).toEqual([chunk]);
+  });
+
+  it("runs a batch no wider than the maxConcurrency its config sets", async () => {
+    let live = 0;
+    let peak = 0;
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      live += 1;
+      peak = Math.max(peak, live);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      live -= 1;
+      return new Response(JSON.stringify(CLEAN.body));
+    }));
+    const runnable = await protectLangChainRunnable(
+      firewall({ outcomes: { scraping: SCRAPING } }),
+      new CountingModel({ responses: ["model answer"] }),
+    );
+    const boundary = (runnable as unknown as { bound: typeof runnable }).bound;
+    const inputs = Array.from({ length: 12 }, (_, index) => `question ${index}`);
+    const widths: number[] = [];
+    for (const [configured, options] of [
+      [runnable.withConfig({ maxConcurrency: 2 }), undefined],
+      [boundary.withConfig({ maxConcurrency: 2 }), undefined],
+      [boundary.withConfig({ maxConcurrency: 2 }), { maxConcurrency: 3 }],
+    ] as const) {
+      peak = 0;
+      expect(await configured.batch(inputs, options)).toHaveLength(12);
+      widths.push(peak);
+    }
+
+    expect(widths).toEqual([2, 2, 3]);
   });
 });
 

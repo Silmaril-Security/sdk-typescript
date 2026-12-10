@@ -727,16 +727,16 @@ export async function protectLangChainRunnable<RunInput, RunOutput, CallOptions 
 ): Promise<RunnableBindingType<RunInput, RunOutput, CallOptions>> {
   const options = withOutcomeSnapshot(adapterOptions);
   rejectConversationOptions(options);
-  firewall.rules(undefined, options.outcomes);
+  firewall.declaredRules(options.outcomes);
   const { Runnable: BaseRunnable, RunnableBinding, RunnableRetry, ensureConfig, mergeConfigs } = await import("@langchain/core/runnables");
   const { IterableReadableStream, concat } = await import("@langchain/core/utils/stream");
-  const { AIMessage, AIMessageChunk, ToolMessage, isBaseMessage } = await import("@langchain/core/messages");
+  const { AIMessage, AIMessageChunk, ToolMessage, isBaseMessage, isBaseMessageChunk } = await import("@langchain/core/messages");
   const inner = answering(runnable, RunnableBinding.isRunnableBinding);
   const chatModel = modelType(inner) === "base_chat_model";
   const llm = modelType(inner) === "base_llm";
   const tool = isTool(inner);
   const toolName = tool ? (inner as { name?: string }).name : undefined;
-  const replied = (error: unknown, text: (content: string) => unknown, call?: ToolCallIdentity): RunOutput => {
+  const replied = (error: unknown, streamed: boolean, call?: ToolCallIdentity): RunOutput => {
     if (!(error instanceof OutcomeReply)) throw error;
     const { content } = error;
     if (tool && call !== undefined) {
@@ -758,7 +758,11 @@ export async function protectLangChainRunnable<RunInput, RunOutput, CallOptions 
         }),
       }) as RunOutput;
     }
-    return (chatModel && typeof content === "string" ? text(content) : content) as RunOutput;
+    if (!chatModel) return content as RunOutput;
+    if (isBaseMessage(content)) {
+      return (streamed && !isBaseMessageChunk(content) ? new AIMessageChunk({ content: content.content }) : content) as RunOutput;
+    }
+    return (streamed ? new AIMessageChunk(replyText(content)) : new AIMessage(replyText(content))) as RunOutput;
   };
   const configFactories = [async (config: RunnableConfig): Promise<RunnableConfig> => {
     const effective = ensureConfig(config);
@@ -793,7 +797,7 @@ export async function protectLangChainRunnable<RunInput, RunOutput, CallOptions 
       try {
         return await this.bound.invoke(input, scoped.config);
       } catch (error) {
-        return replied(error, (content) => new AIMessage(content), toolCallOf(input, options));
+        return replied(error, false, toolCallOf(input, options));
       } finally {
         scoped.dispose();
       }
@@ -818,17 +822,19 @@ export async function protectLangChainRunnable<RunInput, RunOutput, CallOptions 
       options?: Partial<CallOptions> | Partial<CallOptions>[],
       batchOptions?: RunnableBatchOptions,
     ): Promise<(RunOutput | Error)[]> {
-      return BaseRunnable.prototype.batch.call(this, inputs, options, batchOptions);
+      const { maxConcurrency } = this.config;
+      return BaseRunnable.prototype.batch.call(
+        this, inputs, options, maxConcurrency === undefined ? batchOptions : { ...batchOptions, maxConcurrency },
+      );
     }
     override async stream(input: RunInput, options?: Partial<CallOptions>) {
       const scoped = await this.scopedConfig(ensureConfig(options as RunnableConfig | undefined), this.kwargs);
-      const chunk = (content: string): unknown => new AIMessageChunk(content);
       let upstream: AsyncIterable<RunOutput>;
       try {
         upstream = await this.bound.stream(input, scoped.config);
       } catch (error) {
         scoped.dispose();
-        const reply = replied(error, chunk, toolCallOf(input, options));
+        const reply = replied(error, true, toolCallOf(input, options));
         return IterableReadableStream.fromAsyncGenerator((async function* () {
           yield reply;
         })());
@@ -842,7 +848,7 @@ export async function protectLangChainRunnable<RunInput, RunOutput, CallOptions 
           }
         } catch (error) {
           if (delivered) throw error;
-          yield replied(error, chunk, toolCallOf(input, options));
+          yield replied(error, true, toolCallOf(input, options));
         } finally {
           scoped.dispose();
         }
@@ -878,7 +884,7 @@ export async function protectLangChainRunnable<RunInput, RunOutput, CallOptions 
         }
       } catch (error) {
         if (delivered) throw error;
-        yield replied(error, (content) => new AIMessageChunk(content), toolCallOf(merged, options));
+        yield replied(error, true, toolCallOf(merged, options));
       } finally {
         scoped.dispose();
       }

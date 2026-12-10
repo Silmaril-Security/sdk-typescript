@@ -15,18 +15,28 @@
   any other returned value through it. A handler that returns nothing without
   calling `next()` leaves the block standing.
 - A slug is checked only for its shape. The deployment decides which slugs
-  clash with its built-in and default outcomes.
+  clash with its built-in outcomes.
+- A rule that names `hooks` applies only on calls with one of them. A call
+  without a hook throws while a custom outcome is limited to hooks; a rule
+  without a prompt that names hooks does not apply to it.
 - Add `OutcomesCompatibilityError`, thrown when custom outcomes were sent and
   the deployment did not evaluate or refused them, and `FirewallMiddlewareError`.
-  A call with custom outcomes never falls back to `/classify`.
+  A call with custom outcomes never falls back to `/classify`: `/v2/classify`
+  answering 404 or 405, or 403 with API Gateway's missing-route answer, throws
+  it. Any other 403 stays a `SilmarilApiError`, so fail-open adapters fail open.
+  A refusal is a 422 whose `detail` starts with `outcome`, `outcomes` or
+  `custom outcomes`, or lists an error located in `outcomes`.
 - `flush()` can now reject: it rejects with the `OutcomesCompatibilityError` of
-  a background check that sent custom outcomes to a deployment that did not
-  evaluate them.
+  a background check that failed while it waited and sent custom outcomes to a
+  deployment that did not evaluate them. A later `flush()` does not.
 - `protectLangChainRunnable` returns a handler's reply from `invoke()`, `stream()`
-  and each item of `batch()`. A reply to a step nested inside a protected
-  runnable that is neither a chat model nor a tool blocks instead.
+  and each item of `batch()`, as a chat model's message or chunk when it
+  protects one. A reply to a step nested inside a protected runnable that is
+  neither a chat model nor a tool blocks instead. `batch()` keeps to the
+  `maxConcurrency` of the runnable's config.
 - The Vercel AI SDK middleware now aborts a model call started beside an input
-  check when that check blocks, replies, or fails. The AI SDK 5 and 6 middleware
+  check when that check blocks, replies, or fails. On Node.js without
+  `AbortSignal.any`, it stops following the caller's signal once the call ends. The AI SDK 5 and 6 middleware
   holds streamed text for its verdict when a rule applies to `llm_output`.
 - A verdict remembered for a conversation is keyed by the custom outcomes it
   was reached under.

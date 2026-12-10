@@ -82,8 +82,17 @@ function validRule(slug: string, { prompt, hooks, handler }: Exclude<Outcomes<an
   };
 }
 
-/** The rules that apply to a call with this hook. A rule that names hooks applies only to those. */
+/**
+ * The rules that apply to a call with this hook. A rule that names hooks applies
+ * only to those, so a call without a hook cannot send a custom outcome limited to them.
+ */
 export function rulesFor(rules: Rules, hook: HookLabel | undefined): Rules {
+  const limited = hook === undefined
+    ? [...rules].find(([, rule]) => rule.hooks !== undefined && rule.prompt !== undefined)
+    : undefined;
+  if (limited !== undefined) {
+    throw new Error(`Firewall: custom outcome ${JSON.stringify(limited[0])} is limited to hooks; pass a hook`);
+  }
   return new Map(
     [...rules].filter(([, rule]) => rule.hooks === undefined || (hook !== undefined && rule.hooks.has(hook))),
   );
@@ -119,9 +128,9 @@ export async function outcomesHash(rules: Rules): Promise<string | undefined> {
     ));
 }
 
-/** Every outcome a verdict triggered. A 2.0.0 runtime reports only the primary one. */
+/** Every outcome a verdict triggered: those it lists and its primary one, which a 2.0.0 runtime reports alone. */
 export function triggeredOutcomes(result: BlockResult): readonly string[] {
-  return result.outcomes ?? (result.outcome === undefined ? [] : [result.outcome]);
+  return [...result.outcomes ?? [], ...result.outcome ? [result.outcome] : []];
 }
 
 /**

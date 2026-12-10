@@ -52,7 +52,7 @@ export class PendingVerdicts {
   private readonly depths = new Map<string, number>();
   private readonly outstanding = new Set<Promise<unknown>>();
   private readonly waiting: Array<() => void> = [];
-  private unevaluated: Error | undefined;
+  private readonly flushes = new Set<{ unevaluated?: Error }>();
   private draining: Promise<void> | undefined;
   private running = 0;
   private background = 0;
@@ -87,7 +87,7 @@ export class PendingVerdicts {
     return pending.catch((error: unknown) => {
       reportBackground("background classification failed", error);
       if (isOutcomesCompatibilityError(error)) {
-        this.unevaluated = error;
+        for (const flush of this.flushes) flush.unevaluated ??= error;
       }
       return undefined;
     });
@@ -95,27 +95,31 @@ export class PendingVerdicts {
 
   /**
    * Wait until every classification started so far has finished. Rejects with
-   * the `OutcomesCompatibilityError` a background classification recorded,
-   * which nothing else would surface; every concurrent waiter sees it, and the
-   * next drain starts clean.
+   * the first `OutcomesCompatibilityError` a background classification hit
+   * while this drain waited, which nothing else would surface; a later drain
+   * does not see it.
    */
   async drain(): Promise<void> {
-    do {
-      this.draining ??= this.settle().finally(() => {
-        this.draining = undefined;
-      });
-      await this.draining;
-    } while (this.outstanding.size > 0);
+    const flush: { unevaluated?: Error } = {};
+    this.flushes.add(flush);
+    try {
+      do {
+        this.draining ??= this.settle().finally(() => {
+          this.draining = undefined;
+        });
+        await this.draining;
+      } while (this.outstanding.size > 0);
+    } finally {
+      this.flushes.delete(flush);
+    }
+    if (flush.unevaluated !== undefined) {
+      throw flush.unevaluated;
+    }
   }
 
   private async settle(): Promise<void> {
     while (this.outstanding.size > 0) {
       await Promise.allSettled([...this.outstanding]);
-    }
-    const unevaluated = this.unevaluated;
-    this.unevaluated = undefined;
-    if (unevaluated !== undefined) {
-      throw unevaluated;
     }
   }
 

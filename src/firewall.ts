@@ -220,6 +220,17 @@ function blockResultFromDecision(
   });
 }
 
+const OUTCOME_REFUSAL = /^(custom )?outcomes?\b/;
+
+function errorBody(error: SilmarilApiError): unknown {
+  try {
+    return JSON.parse(error.body);
+  } catch (parseError) {
+    if (parseError instanceof SyntaxError) return undefined;
+    throw parseError;
+  }
+}
+
 /**
  * Whether the deployment refused a request's custom outcomes as invalid.
  * Fail-open adapters let an API error through, and a rule the deployment
@@ -229,17 +240,21 @@ function refusesOutcomes(error: unknown): error is SilmarilApiError {
   if (!(error instanceof SilmarilApiError) || error.status !== 422) {
     return false;
   }
-  try {
-    const refusal: unknown = JSON.parse(error.body);
-    if (!isRecord(refusal)) return false;
-    const { detail } = refusal;
-    return typeof detail === "string"
-      ? detail.toLowerCase().includes("outcome")
-      : Array.isArray(detail)
-        && detail.some((entry) => isRecord(entry) && Array.isArray(entry.loc) && entry.loc.includes("outcomes"));
-  } catch {
-    return false;
-  }
+  const refusal = errorBody(error);
+  if (!isRecord(refusal)) return false;
+  const { detail } = refusal;
+  return typeof detail === "string"
+    ? OUTCOME_REFUSAL.test(detail)
+    : Array.isArray(detail)
+      && detail.some((entry) => isRecord(entry) && Array.isArray(entry.loc) && entry.loc.includes("outcomes"));
+}
+
+/** Whether the deployment has no `/v2/classify` route: a 404, a 405, or API Gateway's 403 for a missing route. */
+function missingRoute(error: unknown): error is SilmarilApiError {
+  if (!(error instanceof SilmarilApiError)) return false;
+  if (error.status !== 403) return error.status === 404 || error.status === 405;
+  const body = errorBody(error);
+  return isRecord(body) && body.message === "Missing Authentication Token";
 }
 
 export function blockResultsFromResponse(
@@ -773,12 +788,14 @@ export class Firewall {
     return this.classifySingle(sanitizeText(text), options, { requestId });
   }
 
-  /**
-   * @internal The outcome rules for one call: the client's, then each later
-   * layer's, limited to those that apply to the call's hook.
-   */
+  /** @internal The client's outcome rules, then each later layer's. */
+  declaredRules(...layers: readonly (Outcomes<any> | undefined)[]): Rules {
+    return mergeOutcomes(this.outcomes, ...layers);
+  }
+
+  /** @internal The outcome rules for one call, limited to those that apply to the call's hook. */
   rules(hook: HookLabel | undefined, ...layers: readonly (Outcomes<any> | undefined)[]): Rules {
-    return rulesFor(mergeOutcomes(this.outcomes, ...layers), hook);
+    return rulesFor(this.declaredRules(...layers), hook);
   }
 
   /** @internal Enforce one adapter verdict: run the handlers of the outcomes it triggered, ending in `proceed`. */
@@ -1066,14 +1083,14 @@ export class Firewall {
             { cause: error },
           );
         }
-        if (!(error instanceof SilmarilApiError) || !VERSION_1_FALLBACK_STATUSES.has(error.status)) {
-          throw error;
-        }
-        if (outcomesSent) {
+        if (outcomesSent && missingRoute(error)) {
           throw new OutcomesCompatibilityError(
             `version 2 of the classify API answered HTTP ${error.status}`,
             { cause: error },
           );
+        }
+        if (outcomesSent || !(error instanceof SilmarilApiError) || !VERSION_1_FALLBACK_STATUSES.has(error.status)) {
+          throw error;
         }
       }
     }

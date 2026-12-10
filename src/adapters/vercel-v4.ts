@@ -27,7 +27,7 @@ import {
   withReply,
   type Check,
 } from "./enforce.js";
-import { abortUpstream, linkUpstream } from "./upstream.js";
+import { abortUpstream, linkedCall, linkedStream, linkUpstream } from "./upstream.js";
 
 export const DEFAULT_V4_MAX_BUFFERED_BYTES = 1_048_576;
 export const DEFAULT_V4_MAX_BUFFERED_PARTS = 10_000;
@@ -265,7 +265,7 @@ export function createMiddlewareV4(
   );
   const possibleBlock = requestedMode === undefined || requestedMode === "block";
   const background = !possibleBlock && options.failOpen !== false;
-  firewall.rules(undefined, options.outcomes);
+  firewall.declaredRules(options.outcomes);
   const maxBufferedBytes = validatePositiveLimit(
     options.maxBufferedBytes,
     DEFAULT_V4_MAX_BUFFERED_BYTES,
@@ -365,7 +365,7 @@ export function createMiddlewareV4(
     );
   };
 
-  return {
+  const middleware: FirewallMiddlewareV4 = {
     specificationVersion: "v4",
 
     async transformParams({ params }) {
@@ -845,5 +845,10 @@ export function createMiddlewareV4(
 
       return Object.assign({}, result, { stream: transformed });
     },
+  };
+  return {
+    ...middleware,
+    wrapGenerate: (args) => linkedCall(args.params, () => middleware.wrapGenerate(args)),
+    wrapStream: (args) => linkedStream(args.params, () => middleware.wrapStream(args)),
   };
 }

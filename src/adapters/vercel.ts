@@ -20,7 +20,7 @@ import {
   type Check,
   type WrappedModel,
 } from "./enforce.js";
-import { abortUpstream, linkUpstream } from "./upstream.js";
+import { abortUpstream, linkedCall, linkedStream, linkUpstream } from "./upstream.js";
 
 interface VercelContentPart {
   type?: string;
@@ -261,7 +261,7 @@ export function createMiddleware(
       : options.shadowMode ? "shadow" : "block"
   );
   const background = (requestedMode === "shadow" || requestedMode === "warn") && options.failOpen !== false;
-  firewall.rules(undefined, options.outcomes);
+  firewall.declaredRules(options.outcomes);
   const enforce = createEnforcer(firewall, options, { mode: requestedMode, background, parallel });
   const holdsOutput = (requestedMode === undefined || requestedMode === "block")
     && firewall.rules(HookLabel.LLM_OUTPUT, options.outcomes).size > 0;
@@ -284,7 +284,7 @@ export function createMiddleware(
     );
   };
 
-  return {
+  const middleware: FirewallMiddleware = {
     specificationVersion: "v3",
     middlewareVersion: "v2",
 
@@ -404,5 +404,10 @@ export function createMiddleware(
       );
       return { stream: transformed, ...rest } as unknown as TResult;
     },
+  };
+  return {
+    ...middleware,
+    wrapGenerate: (args) => linkedCall(args.params, () => middleware.wrapGenerate(args)),
+    wrapStream: (args) => linkedStream(args.params, () => middleware.wrapStream(args)),
   };
 }

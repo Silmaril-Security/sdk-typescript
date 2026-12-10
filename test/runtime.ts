@@ -32,5 +32,5 @@ export function triggered(...outcomes: readonly string[]): Reply {
 export const CLEAN = verdict(allowed({ outcomes: null }));
 
 export function firewall(options: Partial<FirewallOptions> = {}): Firewall {
-  return new Firewall({ apiKey: "sk-test", apiUrl: "https://firewall.example", ...options });
+  return new Firewall({ apiKey: "sk-test", apiUrl: "https://test.invalid", ...options });
 }

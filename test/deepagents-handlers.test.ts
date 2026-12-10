@@ -246,7 +246,7 @@ describe("outcome handlers in the Deep Agents middleware", () => {
           prompt: "Leaks records.",
           hooks: [HookLabel.TOOL_RESPONSE],
           handler: async (_ctx, next) => {
-            await fw.protect(async () => "audited", { text: "audit" });
+            await fw.protect(async () => "audited", { text: "audit", hook: HookLabel.USER_INPUT });
             return next();
           },
         },
