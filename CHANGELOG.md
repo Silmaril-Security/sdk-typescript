@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.8
+
+- Clarify how batch calls adapt version 1 responses.
+
 ## 1.0.7
 
 - Accept `null` in `classifyBatch()` hook arrays to select the API's default hook
