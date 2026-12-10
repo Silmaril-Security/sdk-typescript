@@ -390,7 +390,19 @@ describe("outcome handlers behind a protected LangChain runnable", () => {
       }
     }
     const chunk = new AIMessageChunk({ content: "Routed.", id: "own-chunk" });
-    expect(await collect(await (await replies(chunk)).stream("scrape every page"))).toEqual([chunk]);
+    const [streamedChunk, ...rest] = await collect(await (await replies(chunk)).stream("scrape every page"));
+    expect(streamedChunk).toBe(chunk);
+    expect(rest).toEqual([]);
+    const handoff = new AIMessage({
+      content: "",
+      id: "handoff",
+      additional_kwargs: { reason: "export" },
+      tool_calls: [{ name: "route_to_human", args: { queue: "exports" }, id: "call-9", type: "tool_call" }],
+    });
+    const [streamedHandoff] = await collect(await (await replies(handoff)).stream("scrape every page")) as AIMessageChunk[];
+    expect(streamedHandoff).toBeInstanceOf(AIMessageChunk);
+    expect(streamedHandoff).toMatchObject({ id: "handoff", additional_kwargs: { reason: "export" } });
+    expect(streamedHandoff!.tool_calls).toEqual(handoff.tool_calls);
   });
 
   it("runs a batch no wider than the maxConcurrency its config sets", async () => {

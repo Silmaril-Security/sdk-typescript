@@ -760,7 +760,17 @@ export async function protectLangChainRunnable<RunInput, RunOutput, CallOptions 
     }
     if (!chatModel) return content as RunOutput;
     if (isBaseMessage(content)) {
-      return (streamed && !isBaseMessageChunk(content) ? new AIMessageChunk({ content: content.content }) : content) as RunOutput;
+      if (!streamed || isBaseMessageChunk(content)) return content as RunOutput;
+      const { tool_calls, usage_metadata } = content as Partial<Pick<InstanceType<typeof AIMessage>, "tool_calls" | "usage_metadata">>;
+      return new AIMessageChunk({
+        content: content.content,
+        additional_kwargs: content.additional_kwargs,
+        response_metadata: content.response_metadata,
+        ...(content.id === undefined ? {} : { id: content.id }),
+        ...(content.name === undefined ? {} : { name: content.name }),
+        ...(tool_calls === undefined ? {} : { tool_calls }),
+        ...(usage_metadata === undefined ? {} : { usage_metadata }),
+      }) as RunOutput;
     }
     return (streamed ? new AIMessageChunk(replyText(content)) : new AIMessage(replyText(content))) as RunOutput;
   };
