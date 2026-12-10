@@ -220,7 +220,7 @@ function blockResultFromDecision(
   });
 }
 
-const OUTCOME_REFUSAL = /^(custom )?outcomes?\b/;
+const OUTCOME_REFUSAL = /\b(custom )?outcomes?\b/;
 
 function errorBody(error: SilmarilApiError): unknown {
   try {
@@ -851,7 +851,6 @@ export class Firewall {
       const conversation = conversationId(input.metadata);
       const outputOptions = outputRequest(input);
       const started = Promise.resolve().then(() => {
-        // The caller may have aborted after protect() returned its promise.
         callerSignal?.throwIfAborted();
         return operation(controller.signal);
       });
@@ -895,13 +894,9 @@ export class Firewall {
               verdict, generated, outputOptions, controller.signal, () => Promise.resolve(result),
             )),
         );
-        // The caller may have aborted after the output check settled but before this
-        // continuation ran, while protect() was still pending.
         callerSignal?.throwIfAborted();
         return replaced;
       }
-      // The caller may have aborted after the input check settled but before this
-      // continuation ran, while protect() was still pending.
       callerSignal?.throwIfAborted();
       return result;
     } finally {

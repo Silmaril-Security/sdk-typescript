@@ -24,8 +24,8 @@
   A call with custom outcomes never falls back to `/classify`: `/v2/classify`
   answering 404 or 405, or 403 with API Gateway's missing-route answer, throws
   it. Any other 403 stays a `SilmarilApiError`, so fail-open adapters fail open.
-  A refusal is a 422 whose `detail` starts with `outcome`, `outcomes` or
-  `custom outcomes`, or lists an error located in `outcomes`.
+  A refusal is a 422 whose `detail` names `outcome` or `outcomes` as a word,
+  or lists an error located in `outcomes`.
 - `flush()` can now reject: it rejects with the `OutcomesCompatibilityError` of
   a background check that failed while it waited and sent custom outcomes to a
   deployment that did not evaluate them. A later `flush()` does not.

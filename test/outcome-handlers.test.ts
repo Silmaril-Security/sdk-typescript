@@ -362,12 +362,21 @@ describe("a deployment that did not evaluate custom outcomes", () => {
   });
 
   it.each([
+    "outcomes cannot be combined with texts",
     "outcomes exceed 16 rules",
+    'outcome slug "Bad" must match ^[a-z][a-z0-9_]{0,63}$',
     'outcome slug "x" is reserved',
     'outcome "x" must have a non-blank prompt',
-    "outcome options take 1100 tokens; at most 1024 are allowed",
+    'outcome "x" prompt exceeds 500 characters',
+    'outcome "x" prompt must be one line without control characters',
     "custom outcomes are not supported by this deployment's decision model",
+    "this tenant is not entitled to per-request custom outcomes",
+    'outcome slug "x" is already defined by the tenant\'s default outcomes',
+    'outcome slug "x" collides with the tenant\'s active legacy outcomes',
+    "default and request outcomes together exceed 16 rules",
     "custom outcomes need an authenticated organization or API key",
+    "outcome options take 1100 tokens; at most 1024 are allowed",
+    'Failed to deserialize the JSON body into the target type: outcomes: outcomes contains "x" more than once at line 1 column 40',
   ])("reads the 422 %j as a refusal of the outcomes", async (detail) => {
     runtime({ status: 422, body: { detail } });
 
@@ -380,8 +389,7 @@ describe("a deployment that did not evaluate custom outcomes", () => {
     "primary_outcome threshold misconfigured",
     "metadata.outcome_hint must be a string",
     "outcome_hint is invalid",
-    "the outcomes field is invalid",
-    "Outcomes exceed 16 rules",
+    "text must not be empty",
   ])("leaves the 422 %j an API error", async (detail) => {
     runtime({ status: 422, body: { detail } });
 
@@ -938,6 +946,26 @@ describe("custom outcomes through the framework adapters", () => {
     const model = vi.fn();
 
     await expect(middleware.wrapModelCall!(request as never, model as never))
+      .rejects.toBeInstanceOf(OutcomesCompatibilityError);
+    expect(model).not.toHaveBeenCalled();
+  });
+
+  it("does not fail open in LangChain or Deep Agents when the tenant is not entitled to custom outcomes", async () => {
+    const refused = { status: 422, body: { detail: "this tenant is not entitled to per-request custom outcomes" } };
+    runtime(refused);
+    const logger = vi.fn();
+    const handler = await createLangChainHandler(firewall(), { outcomes: { scraping: SCRAPING }, failOpen: true, logger });
+
+    await expect(handler.handleLLMStart?.({} as never, ["hello"], "run-1"))
+      .rejects.toBeInstanceOf(OutcomesCompatibilityError);
+    expect(logger).not.toHaveBeenCalled();
+
+    runtime(refused);
+    const middleware = createDeepAgentsMiddleware(firewall(), { outcomes: { scraping: SCRAPING }, failOpen: true });
+    const messages = [new HumanMessage("hello")];
+    const model = vi.fn();
+
+    await expect(middleware.wrapModelCall!({ messages, state: { messages }, runtime: {} } as never, model as never))
       .rejects.toBeInstanceOf(OutcomesCompatibilityError);
     expect(model).not.toHaveBeenCalled();
   });

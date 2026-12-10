@@ -457,15 +457,18 @@ checked by the AI SDK 7 middleware.
 When a call sends custom outcomes and the deployment answers without evaluating
 them, or refuses them as invalid, the SDK throws `OutcomesCompatibilityError`
 instead of treating the answer as a pass, including a version 1 response from
-`/v2/classify`. A refusal is a 422 whose `detail` starts with `outcome`,
-`outcomes` or `custom outcomes`, or lists an error located in `outcomes`. When
+`/v2/classify`. A refusal is a 422 whose `detail` names `outcome` or
+`outcomes` as a word, or lists an error located in `outcomes`. When
 `/v2/classify` is missing, answering 404 or 405, or 403 with API Gateway's
 `Missing Authentication Token`, the error's `cause` is that response; the call
 is not sent to `/classify`, and the next call tries `/v2/classify` again. Any
 other 403, such as a rejected API key, is the usual `SilmarilApiError`.
 Fail-open adapters propagate `OutcomesCompatibilityError`, and a background
 check in Shadow or Warn mode reports it through `flush()`: every `flush()`
-waiting when the check failed rejects with it, and a later one does not.
+waiting when the check failed rejects with it, and a later one does not. An
+error from a check that failed before any `flush()` was waiting is reported
+only through the background-failure warning, a `console.warn` of
+`silmaril.firewall: background classification failed`.
 
 ## Options
 
