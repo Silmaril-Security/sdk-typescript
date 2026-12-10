@@ -600,10 +600,11 @@ const second = await fw.classify(secondEvent, {
 });
 ```
 
-Responses must contain a `results` array with exactly one result per sent
-input, each with a string `action`. A missing array, mismatched count, or
-missing `action` raises an `Error` before results are returned or blocking
-callbacks run. Retries use the original
+A version 2 response must contain a `results` array with exactly one result per
+input, each with a string `action`. The SDK also [accepts version 1 responses](#configuration)
+and adapts their `predictions` array to the same return type. A response that
+cannot be decoded in either format raises an `Error` before results are returned
+or blocking callbacks run. Retries use the original
 payload snapshot, even if caller-owned inputs change while the request is in flight.
 
 ## Parallel Classification
