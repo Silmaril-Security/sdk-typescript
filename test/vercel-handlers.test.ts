@@ -633,7 +633,7 @@ describe("outcome handlers in the AI SDK 7 middleware", () => {
     expect(denied.finishReason).toMatchObject({ unified: "stop" });
   });
 
-  it("gives a handler a generated or streamed tool call's JSON arguments as an object", async () => {
+  it("gives a handler a tool call's JSON arguments as an object and text-encoded arguments as text", async () => {
     const seen: unknown[] = [];
     const outcomes: Outcomes<any> = {
       bulk_export: {
@@ -669,7 +669,25 @@ describe("outcome handlers in the AI SDK 7 middleware", () => {
     });
     for await (const _part of stream as unknown as AsyncIterable<VercelV4StreamPart>) void _part;
 
-    expect(seen).toEqual([{ limit: 50000 }, { limit: 7 }]);
+    runtime(CLEAN, triggered("bulk_export"));
+    const { stream: text } = await guard().wrapStream({
+      params: { prompt: PROMPT },
+      doStream: async () => ({
+        stream: simulateReadableStream({
+          chunks: [
+            { type: "tool-input-start", id: "call-3", toolName: "export_customers", inputEncoding: "text" },
+            { type: "tool-input-delta", id: "call-3", delta: "{\"limit\":" },
+            { type: "tool-input-delta", id: "call-3", delta: "9}" },
+            { type: "tool-input-end", id: "call-3" },
+            { type: "tool-call", toolCallId: "call-3", toolName: "export_customers", input: JSON.stringify("{\"limit\":9}") },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool_calls" } } as VercelV4StreamPart,
+          ] as VercelV4StreamPart[],
+        }),
+      }),
+    });
+    for await (const _part of text as unknown as AsyncIterable<VercelV4StreamPart>) void _part;
+
+    expect(seen).toEqual([{ limit: 50000 }, { limit: 7 }, "{\"limit\":9}"]);
   });
 
   const TOOL_TURN: readonly VercelV4StreamPart[] = [

@@ -566,7 +566,13 @@ export function createMiddlewareV4(
         }
         try {
           const reply = await replyOrBlock(
-            { text: input, hook: HookLabel.TOOL_CALL, toolName: segment.toolName, toolCallId: segment.id, toolInput: toolInputOf(input) },
+            {
+              text: input,
+              hook: HookLabel.TOOL_CALL,
+              toolName: segment.toolName,
+              toolCallId: segment.id,
+              toolInput: segment.inputEncoding === "text" ? input : toolInputOf(input),
+            },
             params.abortSignal,
           );
           resolveSegment(segment, undefined);
