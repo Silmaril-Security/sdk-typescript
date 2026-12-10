@@ -549,8 +549,9 @@ export function createDeepAgentsMiddleware(firewall: Firewall, middlewareOptions
       if (inputDecision?.enforce) {
         const reply = modelReply(inputDecision);
         if (reply instanceof Command && running !== undefined) {
-          const raced = await running.then((result) => result, () => undefined);
-          if (AIMessage.isInstance(raced)) rewriteInPlace(raced, new AIMessage(SAFE_OUTPUT_MESSAGE));
+          void running.then((raced) => {
+            if (AIMessage.isInstance(raced)) rewriteInPlace(raced, new AIMessage(SAFE_OUTPUT_MESSAGE));
+          }, () => undefined);
         }
         return reply;
       }
