@@ -11,8 +11,23 @@ import type { Firewall } from "../firewall.js";
 import { FirewallBlockedException } from "../exceptions.js";
 import { HookLabel } from "../hooks.js";
 import { validateMode } from "../modes.js";
-import { alongside, reportBackground } from "../pending.js";
-import type { BlockResult, MiddlewareOptions } from "../types.js";
+import { alongside } from "../pending.js";
+import { withOutcomeSnapshot } from "../rules.js";
+import type { MiddlewareOptions } from "../types.js";
+import {
+  REPLY_TEXT_ID,
+  createEnforcer,
+  encodedLength,
+  estimatedPartSize,
+  repliedTurn,
+  replyEnding,
+  replyStream,
+  replyText,
+  toolInputOf,
+  withReply,
+  type Check,
+} from "./enforce.js";
+import { abortUpstream, linkedCall, linkedStream, linkUpstream } from "./upstream.js";
 
 export const DEFAULT_V4_MAX_BUFFERED_BYTES = 1_048_576;
 export const DEFAULT_V4_MAX_BUFFERED_PARTS = 10_000;
@@ -48,16 +63,16 @@ interface V4PromptMessage {
   readonly content: string | ReadonlyArray<V4ContentPart>;
 }
 
-interface V4CallOptions {
+export interface VercelV4CallOptions {
   readonly prompt: ReadonlyArray<V4PromptMessage>;
   readonly abortSignal?: AbortSignal;
 }
 
-interface V4GenerateResult {
+export interface VercelV4GenerateResult {
   readonly content: ReadonlyArray<V4ContentPart>;
 }
 
-interface V4StreamPart {
+export interface VercelV4StreamPart {
   readonly type: string;
   readonly id?: string;
   readonly delta?: string;
@@ -69,22 +84,26 @@ interface V4StreamPart {
 }
 
 interface V4StreamResult {
-  readonly stream: ReadableStream<V4StreamPart>;
+  readonly stream: ReadableStream<VercelV4StreamPart>;
 }
 
-interface WrapGenerateArgs<TResult extends V4GenerateResult> {
-  readonly params: V4CallOptions;
+interface WrapGenerateArgs<TResult extends VercelV4GenerateResult> {
+  readonly params: VercelV4CallOptions;
   readonly doGenerate: () => PromiseLike<TResult>;
 }
 
 interface WrapStreamArgs<TResult extends V4StreamResult> {
-  readonly params: V4CallOptions;
+  readonly params: VercelV4CallOptions;
   readonly doStream: () => PromiseLike<TResult>;
 }
 
 export interface FirewallMiddlewareV4 {
   readonly specificationVersion: "v4";
-  readonly wrapGenerate: <TResult extends V4GenerateResult>(
+  /** Gives the model call a signal the middleware aborts when a parallel input check fails. */
+  readonly transformParams: <TParams extends { readonly abortSignal?: AbortSignal }>(
+    args: { readonly params: TParams },
+  ) => Promise<TParams>;
+  readonly wrapGenerate: <TResult extends VercelV4GenerateResult>(
     args: WrapGenerateArgs<TResult>,
   ) => Promise<TResult>;
   readonly wrapStream: <TResult extends V4StreamResult>(
@@ -92,16 +111,11 @@ export interface FirewallMiddlewareV4 {
   ) => Promise<TResult>;
 }
 
-interface StepContext {
-  readonly toolName?: string;
-  readonly toolCallId?: string;
-}
-
 interface QueueEntry {
-  readonly part: V4StreamPart;
+  readonly part: VercelV4StreamPart;
   readonly size: number;
   status: "pending" | "approved" | "dropped";
-  replacement?: V4StreamPart;
+  replacement?: readonly VercelV4StreamPart[];
 }
 
 interface StreamSegment {
@@ -212,10 +226,6 @@ function validatePositiveLimit(value: number | undefined, fallback: number, name
   return resolved;
 }
 
-function encodedLength(value: string): number {
-  return new TextEncoder().encode(value).byteLength;
-}
-
 async function inputFingerprint(value: string): Promise<string> {
   const digest = await globalThis.crypto.subtle.digest(
     "SHA-256",
@@ -232,16 +242,6 @@ function finalInputBytes(segment: ToolStreamSegment): string {
   return segment.inputEncoding === "text" ? JSON.stringify(input) : input;
 }
 
-function estimatedPartSize(part: V4StreamPart, maximum: number): number {
-  try {
-    const serialized = JSON.stringify(part);
-    if (serialized === undefined) return 64;
-    return Math.min(encodedLength(serialized), maximum + 1);
-  } catch {
-    return maximum + 1;
-  }
-}
-
 /**
  * Create an AI SDK 7 `LanguageModelV4Middleware`.
  *
@@ -251,8 +251,9 @@ function estimatedPartSize(part: V4StreamPart, maximum: number): number {
  */
 export function createMiddlewareV4(
   firewall: Firewall,
-  options: VercelV4MiddlewareOptions = {},
+  middlewareOptions: VercelV4MiddlewareOptions = {},
 ): FirewallMiddlewareV4 {
+  const options = withOutcomeSnapshot(middlewareOptions);
   const scanInput = options.scanInput ?? true;
   const scanOutput = options.scanOutput ?? true;
   const scanToolCalls = options.scanToolCalls ?? false;
@@ -264,6 +265,7 @@ export function createMiddlewareV4(
   );
   const possibleBlock = requestedMode === undefined || requestedMode === "block";
   const background = !possibleBlock && options.failOpen !== false;
+  firewall.declaredRules(options.outcomes);
   const maxBufferedBytes = validatePositiveLimit(
     options.maxBufferedBytes,
     DEFAULT_V4_MAX_BUFFERED_BYTES,
@@ -275,98 +277,50 @@ export function createMiddlewareV4(
     "maxBufferedParts",
   );
 
-  const classifyOrBlock = async (
-    text: string,
-    hook: HookLabel,
-    context: StepContext = {},
-    signal?: AbortSignal,
-  ): Promise<void> => {
-    if (!text.trim()) return;
-    const request = {
-      hook,
-      ...(context.toolName === undefined ? {} : { toolName: context.toolName }),
-      ...(requestedMode === undefined ? {} : { mode: requestedMode }),
-    };
-    if (background) {
-      void firewall.observe(text, request).then((result) => {
-        if (result !== undefined) report(result, text, hook, context);
-      }).catch((error: unknown) => reportBackground("onClassify callback threw", error));
-      return;
-    }
-    const classify = (): Promise<BlockResult> => firewall.classify(text, { ...request, ...(signal === undefined ? {} : { signal }) });
-    report(await (parallel ? firewall.pending.submit(classify, undefined, signal) : classify()), text, hook, context);
+  const enforce = createEnforcer(firewall, options, { mode: requestedMode, background, parallel });
+
+  const passed: { readonly reply?: string } = {};
+
+  /** Resolves with a handler's reply, or undefined when the text passes; rejects when it is blocked. */
+  const replyOrBlock = async (check: Check, signal?: AbortSignal): Promise<string | undefined> => {
+    const returned = await enforce(
+      [check],
+      async () => passed,
+      (content) => ({ reply: replyText(content) }),
+      signal,
+    );
+    return returned === passed ? undefined : returned.reply;
   };
 
-  const report = (result: BlockResult, text: string, hook: HookLabel, context: StepContext): void => {
-    const blocked = result.action !== "allow";
-    const effectiveMode = requestedMode ?? result.mode ?? "block";
-    const event = {
-      hook,
-      ...(context.toolName === undefined ? {} : { toolName: context.toolName }),
-      ...(context.toolCallId === undefined ? {} : { toolCallId: context.toolCallId }),
-      text,
-      result,
-      blocked,
-      mode: effectiveMode,
-      shadowMode: effectiveMode === "shadow",
-    };
-    options.onClassify?.(event);
-    if (!blocked || effectiveMode !== "block") return;
-
-    const error = new FirewallBlockedException({
-      promptText: text,
-      hook,
-      ...(context.toolName === undefined ? {} : { toolName: context.toolName }),
-      ...(context.toolCallId === undefined ? {} : { toolCallId: context.toolCallId }),
-      result,
-    });
-    options.onBlocked?.(error);
-    throw error;
-  };
-
-  const scanPrompt = async (
-    prompt: ReadonlyArray<V4PromptMessage>,
-    signal?: AbortSignal,
-  ): Promise<void> => {
+  const promptChecks = (prompt: ReadonlyArray<V4PromptMessage>): Check[] => {
     // A tool turn can contain several adjacent tool messages. Scan every result
     // in that latest turn while retaining each call's name and ID.
-    const toolTurnResults: Array<{
-      text: string;
-      toolName: string;
-      toolCallId: string;
-    }> = [];
+    const toolTurnResults: Check[] = [];
     for (let index = prompt.length - 1; index >= 0; index--) {
       const message = prompt[index]!;
-      const results = promptToolResults(message);
-      toolTurnResults.unshift(...results);
+      toolTurnResults.unshift(
+        ...promptToolResults(message).map((result) => ({ ...result, hook: HookLabel.TOOL_RESPONSE })),
+      );
       if (message.role.toLowerCase() !== "tool") break;
     }
     if (toolTurnResults.length > 0) {
-      for (const result of toolTurnResults) {
-        await classifyOrBlock(result.text, HookLabel.TOOL_RESPONSE, result, signal);
-      }
-      return;
+      return toolTurnResults;
     }
-
     for (let index = prompt.length - 1; index >= 0; index--) {
       const message = prompt[index]!;
       if (message.role.toLowerCase() !== "user") continue;
       const text = promptText(message);
-      if (text.trim()) {
-        await classifyOrBlock(text, HookLabel.USER_INPUT, {}, signal);
-      }
-      return;
+      return text.trim() ? [{ text, hook: HookLabel.USER_INPUT }] : [];
     }
+    return [];
   };
 
-  const scanGenerateResult = async (
-    result: V4GenerateResult,
-    signal?: AbortSignal,
-  ): Promise<void> => {
+  const resultChecks = (result: VercelV4GenerateResult): Check[] => {
+    const checks: Check[] = [];
     let text = "";
-    const flushText = async (): Promise<void> => {
+    const flushText = (): void => {
       if (scanOutput && text) {
-        await classifyOrBlock(text, HookLabel.LLM_OUTPUT, {}, signal);
+        checks.push({ text, hook: HookLabel.LLM_OUTPUT });
       }
       text = "";
     };
@@ -381,51 +335,87 @@ export function createMiddlewareV4(
         && typeof part.toolName === "string"
         && typeof part.toolCallId === "string"
       ) {
-        await flushText();
-        const input = typeof part.input === "string"
-          ? part.input
-          : stringifyValue(part.input);
-        await classifyOrBlock(input, HookLabel.TOOL_CALL, {
+        flushText();
+        checks.push({
+          text: typeof part.input === "string" ? part.input : stringifyValue(part.input),
+          hook: HookLabel.TOOL_CALL,
           toolName: part.toolName,
           toolCallId: part.toolCallId,
-        }, signal);
+          toolInput: toolInputOf(part.input),
+        });
       }
     }
-    await flushText();
+    flushText();
+    return checks;
   };
 
   const guarded = async <T>(
-    params: V4CallOptions,
+    params: VercelV4CallOptions,
     run: () => PromiseLike<T>,
+    respond: (content: unknown) => T,
     discard?: (result: T) => void,
   ): Promise<T> => {
     if (!scanInput) return run();
-    if (parallel) return alongside(scanPrompt(params.prompt, params.abortSignal), run, discard);
-    await scanPrompt(params.prompt, params.abortSignal);
-    return run();
+    return alongside(
+      (join, decided) => enforce(promptChecks(params.prompt), join, respond, params.abortSignal, decided),
+      run,
+      parallel,
+      discard,
+      (reason) => abortUpstream(params, reason),
+    );
   };
 
-  return {
+  const middleware: FirewallMiddlewareV4 = {
     specificationVersion: "v4",
 
-    async wrapGenerate<TResult extends V4GenerateResult>({
+    async transformParams({ params }) {
+      return linkUpstream(params);
+    },
+
+    async wrapGenerate<TResult extends VercelV4GenerateResult>({
       params,
       doGenerate,
     }: WrapGenerateArgs<TResult>): Promise<TResult> {
-      const result = await guarded(params, doGenerate);
-      await scanGenerateResult(result, params.abortSignal);
-      return result;
+      let generated: TResult | undefined;
+      const result = await guarded(
+        params,
+        async () => {
+          generated = await doGenerate();
+          return generated;
+        },
+        (content) => ({
+          content: [{ type: "text", text: replyText(content) }],
+          ...replyEnding(undefined),
+          warnings: [],
+        }) as unknown as TResult,
+      );
+      if (result !== generated) return result;
+      return enforce(
+        resultChecks(result),
+        async () => result,
+        (content) => withReply(result, replyText(content)),
+        params.abortSignal,
+      );
     },
 
     async wrapStream<TResult extends V4StreamResult>({
       params,
       doStream,
     }: WrapStreamArgs<TResult>): Promise<TResult> {
-      const result = await guarded(params, doStream, (started) => {
-        void started.stream.cancel().catch(() => undefined);
-      });
+      let streamed: TResult | undefined;
+      const result = await guarded(
+        params,
+        async () => {
+          streamed = await doStream();
+          return streamed;
+        },
+        (content) => ({ stream: replyStream(undefined, replyText(content)) }) as unknown as TResult,
+        (discarded) => {
+          void discarded.stream.cancel().catch(() => undefined);
+        },
+      );
 
-      if (!scanOutput && !scanToolCalls) return result;
+      if (result !== streamed || (!scanOutput && !scanToolCalls)) return result;
 
       const textStreams = new Map<string, StreamSegment>();
       const toolStreams = new Map<string, ToolStreamSegment>();
@@ -437,6 +427,15 @@ export function createMiddlewareV4(
       let activeBytes = 0;
       let distinctIds = 0;
       let nextSegmentOrder = 0;
+      let turn: ((part: unknown) => unknown[]) | undefined;
+
+      const release = (
+        part: VercelV4StreamPart,
+        controller: TransformStreamDefaultController<VercelV4StreamPart>,
+      ): void => {
+        (turn === undefined ? [part] : turn(part) as VercelV4StreamPart[])
+          .forEach((released) => controller.enqueue(released));
+      };
 
       const registerId = (): void => {
         distinctIds++;
@@ -453,7 +452,7 @@ export function createMiddlewareV4(
       };
 
       const hold = (
-        part: V4StreamPart,
+        part: VercelV4StreamPart,
         status: QueueEntry["status"],
       ): QueueEntry => {
         const size = estimatedPartSize(part, maxBufferedBytes);
@@ -470,9 +469,9 @@ export function createMiddlewareV4(
       };
 
       const emitOrHold = (
-        part: V4StreamPart,
+        part: VercelV4StreamPart,
         pending: boolean,
-        controller: TransformStreamDefaultController<V4StreamPart>,
+        controller: TransformStreamDefaultController<VercelV4StreamPart>,
       ): QueueEntry | undefined => {
         if (!possibleBlock) {
           controller.enqueue(part);
@@ -482,7 +481,7 @@ export function createMiddlewareV4(
       };
 
       const drain = (
-        controller: TransformStreamDefaultController<V4StreamPart>,
+        controller: TransformStreamDefaultController<VercelV4StreamPart>,
       ): void => {
         try {
           while (queueHead < queue.length) {
@@ -491,9 +490,9 @@ export function createMiddlewareV4(
             queueHead++;
             queuedBytes -= entry.size;
             if (entry.replacement !== undefined) {
-              controller.enqueue(entry.replacement);
+              entry.replacement.forEach((part) => release(part, controller));
             } else if (entry.status === "approved") {
-              controller.enqueue(entry.part);
+              release(entry.part, controller);
             }
           }
         } finally {
@@ -515,21 +514,39 @@ export function createMiddlewareV4(
           entry.status = error === undefined ? "approved" : "dropped";
         }
         if (error !== undefined && segment.entries.length > 0) {
-          segment.entries[0]!.replacement = { type: "error", error };
+          segment.entries[0]!.replacement = [{ type: "error", error }];
+        }
+      };
+
+      const replyInsteadOfTool = (segment: ToolStreamSegment, text: string): void => {
+        const id = `${REPLY_TEXT_ID}-${segment.id}`;
+        segment.entries.forEach((entry) => {
+          entry.status = "dropped";
+        });
+        const first = segment.entries[0];
+        if (first !== undefined) {
+          first.replacement = [
+            { type: "text-start", id },
+            { type: "text-delta", id, delta: text },
+            { type: "text-end", id },
+          ];
         }
       };
 
       const classifyTextSegment = async (
         segment: StreamSegment,
       ): Promise<boolean> => {
+        if (turn !== undefined) {
+          resolveSegment(segment, undefined);
+          return false;
+        }
         try {
-          await classifyOrBlock(
-            segment.deltas.join(""),
-            HookLabel.LLM_OUTPUT,
-            {},
+          const reply = await replyOrBlock(
+            { text: segment.deltas.join(""), hook: HookLabel.LLM_OUTPUT },
             params.abortSignal,
           );
           resolveSegment(segment, undefined);
+          if (reply !== undefined) turn = repliedTurn(reply);
           return false;
         } catch (error) {
           if (!(error instanceof FirewallBlockedException)) throw error;
@@ -543,15 +560,26 @@ export function createMiddlewareV4(
       ): Promise<{ blocked: boolean; fingerprint: string }> => {
         const input = segment.deltas.join("");
         const fingerprint = await inputFingerprint(finalInputBytes(segment));
+        if (turn !== undefined) {
+          resolveSegment(segment, undefined);
+          return { blocked: true, fingerprint };
+        }
         try {
-          await classifyOrBlock(
-            input,
-            HookLabel.TOOL_CALL,
-            { toolName: segment.toolName, toolCallId: segment.id },
+          const reply = await replyOrBlock(
+            {
+              text: input,
+              hook: HookLabel.TOOL_CALL,
+              toolName: segment.toolName,
+              toolCallId: segment.id,
+              toolInput: segment.inputEncoding === "text" ? input : toolInputOf(input),
+            },
             params.abortSignal,
           );
           resolveSegment(segment, undefined);
-          return { blocked: false, fingerprint };
+          if (reply === undefined) return { blocked: false, fingerprint };
+          replyInsteadOfTool(segment, reply);
+          turn = repliedTurn(reply);
+          return { blocked: true, fingerprint };
         } catch (error) {
           if (!(error instanceof FirewallBlockedException)) throw error;
           resolveSegment(segment, error);
@@ -592,7 +620,7 @@ export function createMiddlewareV4(
       };
 
       const transformed = result.stream.pipeThrough(
-        new TransformStream<V4StreamPart, V4StreamPart>({
+        new TransformStream<VercelV4StreamPart, VercelV4StreamPart>({
           async transform(part, controller): Promise<void> {
             params.abortSignal?.throwIfAborted();
 
@@ -817,5 +845,10 @@ export function createMiddlewareV4(
 
       return Object.assign({}, result, { stream: transformed });
     },
+  };
+  return {
+    ...middleware,
+    wrapGenerate: (args) => linkedCall(args.params, () => middleware.wrapGenerate(args)),
+    wrapStream: (args) => linkedStream(args.params, () => middleware.wrapStream(args)),
   };
 }

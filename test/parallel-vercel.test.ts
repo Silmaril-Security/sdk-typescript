@@ -1,5 +1,9 @@
 // Copyright (c) 2024-2026 Silmaril Security Inc. All rights reserved.
 
+import { getEventListeners } from "node:events";
+
+import type { LanguageModelV3 } from "@ai-sdk/provider";
+import { wrapLanguageModel } from "ai";
 import { describe, expect, it, vi } from "vitest";
 
 import {
@@ -60,11 +64,36 @@ describe("Vercel middleware defaults", () => {
 });
 
 interface AnyMiddleware {
+  transformParams: <P extends { abortSignal?: AbortSignal }>(args: { params: P }) => Promise<P>;
   wrapGenerate: (args: never) => Promise<unknown>;
   wrapStream: (args: never) => Promise<unknown>;
 }
 
 type Create = (firewall: Firewall, options: MiddlewareOptions) => AnyMiddleware;
+
+describe("Vercel middleware wrapped by the AI SDK", () => {
+  it("aborts the model call the SDK started when a parallel input check blocks", async () => {
+    const held = heldFirewall(["block"]);
+    held.release();
+    let upstream: AbortSignal | undefined;
+    const model = wrapLanguageModel({
+      model: {
+        specificationVersion: "v3",
+        provider: "test",
+        modelId: "test",
+        supportedUrls: {},
+        doGenerate: (options: { abortSignal?: AbortSignal }) => {
+          upstream = options.abortSignal;
+          return new Promise(() => undefined);
+        },
+      } as unknown as LanguageModelV3,
+      middleware: createMiddleware(held.firewall, { parallel: true }),
+    });
+
+    await expect(model.doGenerate({ prompt: PROMPT } as never)).rejects.toBeInstanceOf(FirewallBlockedException);
+    expect(upstream?.reason).toBeInstanceOf(FirewallBlockedException);
+  });
+});
 
 describe.each<[string, Create]>([
   ["v3", createMiddleware as Create],
@@ -137,6 +166,90 @@ describe.each<[string, Create]>([
 
     await expect(outcome).rejects.toBeInstanceOf(FirewallBlockedException);
     expect(doGenerate).toHaveBeenCalledOnce();
+  });
+
+  it("aborts a model call that started before its input was blocked, and not the caller's signal", async () => {
+    const held = heldFirewall(["block"]);
+    held.release();
+    const middleware = create(held.firewall, { parallel: true });
+    const caller = new AbortController();
+    const params = await middleware.transformParams({ params: { prompt: PROMPT, abortSignal: caller.signal } });
+
+    const outcome = middleware.wrapGenerate({
+      params, doGenerate: () => new Promise(() => undefined),
+    } as never);
+
+    await expect(outcome).rejects.toBeInstanceOf(FirewallBlockedException);
+    expect(params.abortSignal.reason).toBeInstanceOf(FirewallBlockedException);
+    expect(caller.signal.aborted).toBe(false);
+  });
+
+  it("stops following the caller's signal once a call settles where AbortSignal.any is missing", async () => {
+    const any = Object.getOwnPropertyDescriptor(AbortSignal, "any")!;
+    Object.defineProperty(AbortSignal, "any", { value: undefined, configurable: true });
+    try {
+      const held = heldFirewall();
+      held.release();
+      const middleware = create(held.firewall, { parallel: true, scanOutput: false });
+      const caller = new AbortController();
+      const listening = () => getEventListeners(caller.signal, "abort").length;
+      const linked = () => middleware.transformParams({ params: { prompt: PROMPT, abortSignal: caller.signal } });
+      const parts = () => new ReadableStream({
+        start(controller) {
+          controller.enqueue({ type: "text-delta", id: "1", delta: "answer" });
+          controller.close();
+        },
+      });
+
+      await middleware.wrapGenerate({
+        params: await linked(), doGenerate: async () => ({ content: [{ type: "text", text: "answer" }] }),
+      } as never);
+      await expect(middleware.wrapGenerate({
+        params: await linked(), doGenerate: async () => { throw new Error("provider down"); },
+      } as never)).rejects.toThrow("provider down");
+      expect(listening()).toBe(0);
+
+      const read = (await middleware.wrapStream({ params: await linked(), doStream: async () => ({ stream: parts() }) } as never)) as {
+        stream: ReadableStream<unknown>;
+      };
+      expect(listening()).toBe(1);
+      const delivered: unknown[] = [];
+      for await (const part of read.stream as unknown as AsyncIterable<unknown>) delivered.push(part);
+      expect(delivered).toEqual([{ type: "text-delta", id: "1", delta: "answer" }]);
+      expect(listening()).toBe(0);
+
+      const cancelled = (await middleware.wrapStream({ params: await linked(), doStream: async () => ({ stream: parts() }) } as never)) as {
+        stream: ReadableStream<unknown>;
+      };
+      await cancelled.stream.cancel();
+      expect(listening()).toBe(0);
+
+      const streaming = await linked();
+      let upstream!: ReadableStreamDefaultController<unknown>;
+      await middleware.wrapStream({
+        params: streaming,
+        doStream: async () => ({ stream: new ReadableStream({ start(controller) { upstream = controller; } }) }),
+      } as never);
+      caller.abort(new Error("caller stopped"));
+      expect(streaming.abortSignal.reason).toEqual(new Error("caller stopped"));
+      upstream.close();
+    } finally {
+      Object.defineProperty(AbortSignal, "any", any);
+    }
+  });
+
+  it("keeps the model call following the caller's signal", async () => {
+    const middleware = create(heldFirewall().firewall, { parallel: true });
+    const caller = new AbortController();
+    const params = await middleware.transformParams({ params: { prompt: PROMPT, abortSignal: caller.signal } });
+    const unsignalled = await middleware.transformParams<{ prompt: typeof PROMPT; abortSignal?: AbortSignal }>({
+      params: { prompt: PROMPT },
+    });
+
+    caller.abort(new Error("caller stopped"));
+
+    expect(params.abortSignal.reason).toEqual(new Error("caller stopped"));
+    expect(unsignalled.abortSignal?.aborted).toBe(false);
   });
 
   it("cancels a stream that started before its input was blocked", async () => {

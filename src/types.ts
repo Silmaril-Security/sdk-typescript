@@ -50,6 +50,8 @@ export interface BlockResult {
   readonly confidence?: Confidence;
   readonly severity?: Severity;
   readonly outcome?: string;
+  /** Every outcome that triggered: built-in outcomes first, then custom outcomes in declaration order. */
+  readonly outcomes?: readonly string[];
   readonly governance?: GovernanceDecision;
   readonly modelId?: string;
   /** Applied review selection acknowledged by the server; not proof that a judge executed. */
@@ -57,6 +59,57 @@ export interface BlockResult {
   /** Omitted when neither an explicit local override nor a version 1 response supplies a mode. */
   readonly mode?: FirewallMode;
 }
+
+/** What an outcome handler sees about the event that triggered its outcome. */
+export interface OutcomeContext<TResult = unknown> {
+  /** The triggered outcome this handler is running for. */
+  readonly outcome: string;
+  /** The verdict, with every triggered outcome on `result.outcomes`. */
+  readonly result: BlockResult;
+  readonly hook?: HookLabel;
+  readonly text: string;
+  readonly toolName?: string;
+  readonly toolInput?: unknown;
+  readonly metadata?: ClassificationMetadata;
+  /**
+   * Aborts when the protected call is cancelled or another handler ends it. A
+   * protected LangChain.js runnable and the Deep Agents middleware pass the
+   * framework call's own signal. A bare LangChain.js callback handler cannot
+   * read it, so its signal never aborts.
+   */
+  readonly signal: AbortSignal;
+  /** Throws the `FirewallBlockedException` a rule without a handler throws. */
+  block(): never;
+  /**
+   * The reply that replaces the protected call's result: an adapter's native
+   * reply or tool denial, or the content itself in `protect()`. A bare
+   * LangChain.js callback handler cannot reply, so there it blocks.
+   */
+  respond(content: unknown): TResult;
+}
+
+/**
+ * Runs when its outcome triggers in Block mode. `next()` continues to the next
+ * triggered outcome and finally the protected call; a returned value replaces
+ * the result, returning nothing without calling `next()` keeps the block, and a
+ * thrown error reaches the caller unchanged.
+ */
+export type OutcomeHandler<TResult = unknown> = (
+  ctx: OutcomeContext<TResult>,
+  next: () => Promise<TResult>,
+) => PromiseLike<TResult | void> | TResult | void;
+
+export interface OutcomeRule<TResult = unknown> {
+  /** What a custom outcome means. A rule without one handles the served model's built-in outcome of that name. */
+  prompt?: string;
+  /** Limits the rule to calls with one of these hooks. `unknown` is not a hook a rule can name. */
+  hooks?: readonly Exclude<HookLabel, "unknown">[];
+  /** Required without a prompt. Defaults to `(ctx) => ctx.block()`. */
+  handler?: OutcomeHandler<TResult>;
+}
+
+/** Outcome rules by slug, in declaration order. A string is shorthand for `{ prompt }`. */
+export type Outcomes<TResult = unknown> = Readonly<Record<string, string | OutcomeRule<TResult>>>;
 
 export interface FirewallOptions {
   apiKey: string;
@@ -72,6 +125,8 @@ export interface FirewallOptions {
   maxConcurrent?: number;
   /** Unjoined background classifications kept per conversation. Default 64. */
   maxQueued?: number;
+  /** Custom outcomes and handlers for every call on this client. */
+  outcomes?: Outcomes<any>;
 }
 
 export type ClassificationMetadata = Readonly<Record<string, unknown>>;
@@ -91,9 +146,13 @@ export interface ClassifyOptions {
    * and rejects with the signal's reason; sibling calls are unaffected.
    */
   signal?: AbortSignal;
+  /** Outcomes for this call, added to the client's. `classify()` sends their prompts and runs no handler. */
+  outcomes?: Outcomes<any>;
 }
 
-export interface ProtectOptions<TResult> extends ClassifyOptions {
+export interface ProtectOptions<TResult> extends Omit<ClassifyOptions, "outcomes"> {
+  /** Outcomes for this call, added to the client's. A handler may return a `TResult` in place of the operation's. */
+  outcomes?: Outcomes<TResult>;
   /**
    * Cancels this `protect()` call only, at any point before it settles. Aborting
    * aborts the operation's signal and rejects with the signal's reason, even
@@ -139,6 +198,8 @@ export interface LangChainAdapterOptions {
   onClassify?: (event: ClassifyEvent) => void;
   /** Run input and tool-result checks beside the model call and join them before output is used. */
   parallel?: boolean;
+  /** Outcomes for every check this adapter makes, added to the client's. */
+  outcomes?: Outcomes<any>;
 }
 
 export interface LangChainFirewallHandler {
@@ -180,4 +241,6 @@ export interface MiddlewareOptions {
   parallel?: boolean;
   /** Shadow and Warn classify in the background unless this is false, which keeps them inline so classification errors reach the caller. */
   failOpen?: boolean;
+  /** Outcomes for every check this adapter makes, added to the client's. */
+  outcomes?: Outcomes<any>;
 }

@@ -26,6 +26,7 @@ interface WireDecision {
   readonly confidence: string | null;
   readonly severity: string | null;
   readonly outcome: string | null;
+  readonly outcomes: readonly string[] | null;
   readonly governance: WireGovernance | null;
   readonly model_id: string | null;
 }
@@ -74,7 +75,7 @@ function parse(response: WireResponse): BlockResult[] {
   return blockResultsFromResponse(response, response.results.length, undefined, response.review);
 }
 
-describe("classify contract 2.0.0", () => {
+describe("classify contract 2.1.0", () => {
   it("vendors cases.json with the digest pinned by SHA256SUMS", () => {
     const pinned = new Map(
       readFileSync(new URL("SHA256SUMS", CONTRACT), "utf8")
@@ -106,6 +107,7 @@ describe("classify contract 2.0.0", () => {
         confidence: null,
         severity: null,
         outcome: null,
+        outcomes: null,
         governance: null,
         model_id: null,
       }],

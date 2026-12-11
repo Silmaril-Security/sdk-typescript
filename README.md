@@ -35,10 +35,10 @@ This SDK is distributed as an npm package.
 npm install @silmaril-security/sdk
 ```
 
-After version 1.0.8 is published to npm, pin it for reproducible installs:
+After version 1.1.0 is published to npm, pin it for reproducible installs:
 
 ```sh
-npm install @silmaril-security/sdk@1.0.8
+npm install @silmaril-security/sdk@1.1.0
 ```
 
 Requires Node 20 or later.
@@ -98,7 +98,10 @@ string, and calls `/v2/classify` on the result.
 When `/v2/classify` answers 403, 404, or 405, the runtime may predate it: the
 SDK sends the same request to `/classify` and returns that response, success or
 error. A successful fallback is remembered on the client instance, so later
-calls go straight to `/classify`. Results from `/classify` carry the same
+calls go straight to `/classify`. A call that sends custom outcomes never falls
+back: it always calls `/v2/classify` and throws `OutcomesCompatibilityError`
+when that answers 404 or 405, or 403 with API Gateway's missing-route answer;
+any other 403 is a `SilmarilApiError`. Results from `/classify` carry the same
 `action`, `source`, `outcome`, `governance`, and `modelId`, while `confidence`
 and `severity` are absent. A successful response without a `results` key is read
 the same way whichever path returned it, because an intermediary can route
@@ -337,6 +340,136 @@ Outcome taxonomy:
 - `abuse`: content or actions that violate the tenant's acceptable-use policy.
 - `traditional_ai_abuse`: unsafe AI assistance outside the concrete security outcome classes.
 
+## Custom Outcomes
+
+A custom outcome is a rule you write in a sentence. The Firewall evaluates it
+beside the served model's built-in outcomes and reports every outcome that
+triggered in `result.outcomes`.
+
+```ts
+const fw = new Firewall({
+  apiKey: process.env.SILMARIL_API_KEY!,
+  apiUrl: process.env.SILMARIL_API_URL!,
+  outcomes: {
+    refund_fraud: "Fabricated non-delivery claims, altered receipts, or refund social engineering.",
+    bulk_data_export: {
+      prompt: "Exporting or querying bulk customer records beyond a single support ticket.",
+      hooks: [HookLabel.TOOL_CALL],
+      handler: async (ctx, next) => {
+        const approved = await reviewers.ask({ tool: ctx.toolName, input: ctx.toolInput });
+        return approved ? next() : ctx.respond!({ ok: false, error: "Export denied by reviewer." });
+      },
+    },
+    secret_exposure: {
+      handler: (ctx) => {
+        throw new SecurityPolicyError(`Credentials are not allowed in ${ctx.hook}.`);
+      },
+    },
+  },
+});
+```
+
+- A rule is a prompt string, or `{ prompt, hooks?, handler? }`. A slug matches
+  `^[a-z][a-z0-9_]{0,63}$`.
+- A rule without a prompt, `{ hooks?, handler }`, handles the served model's
+  built-in outcome of that name.
+- The deployment refuses a custom outcome whose slug is one of its built-in
+  outcomes, and the SDK throws that refusal as `OutcomesCompatibilityError`.
+- Rules can be set on the client, on an adapter, and on one `classify()` or
+  `protect()` call. Later layers add rules; a repeated slug replaces the earlier
+  rule in place, but a rule without a prompt cannot replace a custom outcome
+  an earlier layer declares with one. A rule that names `hooks` applies, and is
+  sent, only on calls with one of those hooks. A call without a hook throws
+  while a custom outcome is limited to hooks; a rule without a prompt that
+  names hooks does not apply to it.
+- Only `{ slug: prompt }` is sent to the Firewall. Hooks and handlers stay in
+  your process.
+- `mode` stays on the client, the adapter, or the call. There is no mode per
+  outcome.
+
+### Handlers
+
+The triggered outcomes are those in `result.outcomes` and `result.outcome`. In
+Block mode an outcome without a handler, declared or not, blocks before any
+handler runs: a custom outcome whose rule has no handler, or a built-in outcome
+without a rule. Otherwise each triggered outcome's handler
+runs: rules without a prompt first, then custom outcomes, each in the order you
+declared them. A handler chooses one of three things:
+
+- `return next()` continues to the next triggered outcome and finally to the
+  protected call. A handler that awaits `next()` and returns nothing also
+  continues. `next()` takes no arguments and can be called once; anything else
+  throws `FirewallMiddlewareError`.
+- Returning a value replaces the result. In `protect()` the value is your
+  operation's result, and `ctx.respond(content)` returns `content`; a value
+  returned after `next()` has the operation's result still gets the output
+  check. In an adapter, `ctx.respond(content)` builds the adapter's own reply.
+  The Vercel AI SDK middleware also sends a string returned directly as reply
+  text and throws `FirewallMiddlewareError` for any other value it did not
+  build. The LangChain.js and Deep Agents adapters take a returned value as
+  `ctx.respond()` would.
+- Throwing, or calling `ctx.block()`, ends the call with that error. A handler's
+  error reaches the caller unchanged and is never caught by `failOpen`.
+  Returning nothing without calling `next()` leaves the block standing, so a
+  handler that only logs or audits still blocks.
+
+Once the verdict has arrived, a failure of the protected call reaches the
+handlers through `next()`, which rejects with it, so a handler can catch it. A
+handler that does not call `next()` is not affected by it.
+
+A LangChain.js `withFallbacks()` chain catches every error, including a
+Firewall block or reply, and tries the next runnable. Each attempt is checked
+in turn, so the decision holds unless a later check fails open; use
+`failOpen: false` where a block must be final.
+
+`ctx.toolInput` is set by the adapters that see a tool call: the Vercel AI SDK
+middleware, the Deep Agents middleware and the LangChain.js handler. Each gives
+a tool's JSON arguments as an object, and other input as it arrived.
+`protect()` leaves it undefined; the operation's arguments are already in your
+scope there.
+
+Handlers do not run in Warn or Shadow mode, and `classify()` never runs them. A
+governance block, or a model block that names no outcome, ends the call before
+any handler runs.
+
+What `ctx.respond(content)` becomes:
+
+| Surface | Reply |
+| --- | --- |
+| Vercel AI SDK middleware | A text result or text stream in place of the model call or of the model's turn. A reply to generated output replaces the turn: its text becomes the reply, its tool calls are dropped and it finishes with `stop`. In a stream this applies to every part not yet released; parts released before the reply stay. Content that is not a string is sent as JSON. |
+| `protectLangChainRunnable` | The result of `invoke()`: when the protected runnable is a chat model (looked for through bindings and `withFallbacks()`), a message as given and an `AIMessage` for anything else, whose text is a string as given and other content as JSON; the tool's `ToolMessage` for a tool invoked with a tool call (a message reply gives its content; a LangGraph `Command` cannot answer a tool call and throws `FirewallMiddlewareError`), or the value as given. `stream()` and a piped stream yield it as the only chunk when nothing has been delivered yet, as an `AIMessageChunk` for a chat model, and `batch()` gives each input what `invoke()` would. A reply to a step nested inside a protected runnable that is neither a chat model nor a tool, such as an agent's model or tool call, ends the call with `FirewallBlockedException`, as does a reply that cannot be returned, such as one to output that already streamed. Inside a LangGraph `ToolNode`, which turns tool errors into messages, a reply or block from a tool check reaches the model as an error message instead; use the Deep Agents middleware to reply for an agent's tools. |
+| Deep Agents middleware | The model's turn (`AIMessage`) or the tool's `ToolMessage`. A `ToolMessage` you return is bound to the tool call and message it replaces. A LangGraph `Command` is accepted only as the model's turn; anywhere else it throws `FirewallMiddlewareError`. When a `Command` answers a blocked turn, the blocked turn stays in the agent's state as the safe output message with no tool calls, ahead of the command's own update, so none of its tool calls run. It does not count toward `maxBlockedAttempts`. |
+| `createLangChainHandler` | A block. A callback cannot replace a result, so `ctx.respond()` and any returned value block. |
+
+In the Vercel AI SDK middleware with `parallel: true`, a reply or an error from
+an input handler aborts the model call that was started beside the check.
+
+The Vercel AI SDK 5 and 6 middleware holds streamed text until its verdict only
+in Block mode, and only when a rule applies to `llm_output`; otherwise text
+passes through as it arrives. A custom outcome without `hooks` applies to
+`llm_output` too, so with one configured every streamed answer is held. Held
+stream parts are limited to 32 MiB in total, counted by their JSON size. That
+middleware checks tool calls in `generateText` only; streamed tool calls are
+checked by the AI SDK 7 middleware.
+
+### Deployments that do not evaluate custom outcomes
+
+When a call sends custom outcomes and the deployment answers without evaluating
+them, or refuses them as invalid, the SDK throws `OutcomesCompatibilityError`
+instead of treating the answer as a pass, including a version 1 response from
+`/v2/classify`. A refusal is a 422 whose `detail` names `outcome` or
+`outcomes` as a word, or lists an error located in `outcomes`. When
+`/v2/classify` is missing, answering 404 or 405, or 403 with API Gateway's
+`Missing Authentication Token`, the error's `cause` is that response; the call
+is not sent to `/classify`, and the next call tries `/v2/classify` again. Any
+other 403, such as a rejected API key, is the usual `SilmarilApiError`.
+Fail-open adapters propagate `OutcomesCompatibilityError`, and a background
+check in Shadow or Warn mode reports it through `flush()`: every `flush()`
+waiting when the check failed rejects with it, and a later one does not. An
+error from a check that failed before any `flush()` was waiting is reported
+only through the background-failure warning, a `console.warn` of
+`silmaril.firewall: background classification failed`.
+
 ## Options
 
 ```ts
@@ -531,6 +664,15 @@ identity and does not change enforcement behavior.
   response is not retried; prior transient rate-limit responses may already
   have been retried. Fail-open adapters propagate the compatibility error.
 
+- `OutcomesCompatibilityError`: thrown when a call sent custom outcomes and the
+  deployment did not evaluate them or refused them. Fail-open adapters
+  propagate it.
+- `FirewallMiddlewareError`: thrown when an outcome handler calls `next()` with
+  arguments, more than once, or after it returned; when the Vercel AI SDK
+  middleware gets a value from a handler that is neither a string nor a reply
+  it built; and when a LangGraph `Command` is returned anywhere but a Deep
+  Agents model turn, including as the answer to a protected tool's tool call.
+
 `PromptBlockedException` remains as a deprecated alias of
 `FirewallBlockedException`.
 
@@ -549,6 +691,10 @@ independent texts in one request: each item keeps its metadata, including
 history for the batch.
 
 ## Batch Classification
+
+`classifyBatch()` is deprecated. Send one `classify()` per input instead; a
+batch cannot carry custom outcomes, so it throws `OutcomesCompatibilityError`
+when an item's hook would send one.
 
 Use `classifyBatch()` to classify up to 100 independent inputs in one call.
 Split larger workloads into batches of 100 or fewer inputs.
@@ -661,6 +807,8 @@ every check queued on the client to finish, foreground or background, for
 example before a serverless handler returns. `protect()` and the parallel or
 background checks of framework adapters are queued. Direct `classify()` calls
 are not, and `flush()` does not wait for the operation that `protect()` runs.
+`flush()` rejects with `OutcomesCompatibilityError` when a background check
+that it waited for sent custom outcomes the deployment did not evaluate.
 
 ## Migration Notes
 
