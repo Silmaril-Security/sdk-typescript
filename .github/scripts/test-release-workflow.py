@@ -35,7 +35,7 @@ gh() {
   if [[ "$*" == "api --include repos/$GITHUB_REPOSITORY/releases/tags/$TAG" ]]; then
     echo "HTTP/2.0 $RELEASE_STATUS stub"
     [[ "$RELEASE_STATUS" == 200 ]]
-  elif [[ "$*" == "release create $TAG --verify-tag --title $TAG --notes Release $TAG" ]]; then
+  elif [[ "$*" == "release create $TAG --verify-tag --title $TAG --notes Release $TAG --prerelease=$PRERELEASE" ]]; then
     touch "$RUNNER_TEMP/create-attempted"
     [[ "$TAG_STATUS" == 0 ]] || return 1
     touch "$RUNNER_TEMP/release-created"
@@ -61,6 +61,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
             "RUNNER_TEMP": str(workdir),
             "TAG": f"v{version}",
             "NPM_DIST_TAG": dist_tag,
+            "PRERELEASE": str(dist_tag == "next").lower(),
             "TAG_STATUS": str(tag),
             "REGISTRY_STATUS": str(registry),
             "RELEASE_STATUS": str(release),
@@ -96,7 +97,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 })
 
     def test_publish_uses_the_planned_channel(self):
-        for version, expected in (("1.2.3", "latest"), ("1.3.0-rc.1", "next"), ("1.3.0+build.1", "latest")):
+        for version, expected in (("1.2.3", "latest"), ("1.3.0-rc.1", "next")):
             with self.subTest(version=version), tempfile.TemporaryDirectory() as temp:
                 workdir = Path(temp)
                 plan = self.run_step(self.plan, workdir, tag=2, registry=404, version=version)
@@ -106,6 +107,19 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 publish = self.run_step(self.publish, workdir, tag=2, version=version, dist_tag=outputs["dist_tag"])
                 self.assertEqual(publish.returncode, 0, publish.stdout + publish.stderr)
                 self.assertEqual((workdir / "publish-tag").read_text().strip(), expected)
+
+                release = self.run_step(self.release, workdir, tag=0, release=404,
+                                        version=version, dist_tag=outputs["dist_tag"])
+                self.assertEqual(release.returncode, 0, release.stdout + release.stderr)
+                self.assertTrue((workdir / "release-created").exists())
+
+    def test_build_metadata_is_rejected(self):
+        for version in ("1.3.0+build.1", "1.3.0-rc.1+build.2"):
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as temp:
+                result = self.run_step(self.plan, Path(temp), tag=2, registry=404, version=version)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Invalid package version", result.stdout)
+                self.assertFalse((Path(temp) / "output").exists())
 
     def test_release_is_created_only_for_missing_metadata_and_an_existing_tag(self):
         for status, tag, exit_code, attempted, created in [
