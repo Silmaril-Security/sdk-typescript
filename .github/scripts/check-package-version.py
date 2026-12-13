@@ -27,7 +27,10 @@ def version_at(revision):
         ["git", "show", f"{revision}:{MANIFEST}"], text=True
     )
     value = json.loads(manifest)["version"]
-    return Version.parse(value)
+    parsed = Version.parse(value)
+    if parsed.build is not None:
+        raise SystemExit("npm package versions cannot include build metadata")
+    return parsed
 
 
 def main(base, candidate):

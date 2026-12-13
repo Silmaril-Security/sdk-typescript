@@ -59,13 +59,13 @@ jobs:
           version="$(node -p "require('./package.json').version")"
           tag="v${version}"
 
-          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?(\+[a-zA-Z0-9.-]+)?$ ]]; then
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?$ ]]; then
             echo "::error::Invalid package version: $version"
             exit 1
           fi
 
           dist_tag=latest
-          if [[ "${version%%+*}" == *-* ]]; then
+          if [[ "$version" == *-* ]]; then
             dist_tag=next
           fi
 
@@ -220,12 +220,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.plan.outputs.tag }}
+          PRERELEASE: ${{ needs.plan.outputs.dist_tag == 'next' }}
         run: |
           set -euo pipefail
           if response=$(gh api --include "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" 2>&1); then
             echo "Release $TAG already exists; skipping."
           elif [[ "$response" =~ ^HTTP/[0-9.]+[[:space:]]404[[:space:]] ]]; then
-            gh release create "$TAG" --verify-tag --title "$TAG" --notes "Release $TAG"
+            gh release create "$TAG" --verify-tag --title "$TAG" --notes "Release $TAG" --prerelease="$PRERELEASE"
           else
             echo "::error::Could not check GitHub release $TAG."
             printf '%s\n' "$response" >&2
