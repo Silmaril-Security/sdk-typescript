@@ -38,15 +38,20 @@ interface VercelGenerateResult {
   content?: ReadonlyArray<VercelContentPart & VercelToolCall>;
 }
 
+interface VercelCallParams extends Record<string, unknown> {
+  prompt?: ReadonlyArray<VercelPromptMessage>;
+  abortSignal?: AbortSignal;
+}
+
 interface WrapGenerateArgs<TResult extends VercelGenerateResult & Record<string, unknown>> {
-  params: { prompt?: ReadonlyArray<VercelPromptMessage> } & Record<string, unknown>;
+  params: VercelCallParams;
   doGenerate: () => PromiseLike<TResult>;
 }
 
 interface WrapStreamArgs<
   TResult extends { stream: ReadableStream<unknown> } & Record<string, unknown>,
 > {
-  params: { prompt?: ReadonlyArray<VercelPromptMessage> } & Record<string, unknown>;
+  params: VercelCallParams;
   doStream: () => PromiseLike<TResult>;
 }
 
@@ -175,6 +180,7 @@ export function createMiddleware(
     text: string,
     hook: HookLabel,
     context: VercelStepContext = { toolName: undefined, toolCallId: undefined },
+    signal?: AbortSignal,
   ): Promise<void> => {
     if (!text.trim()) {
       return;
@@ -191,8 +197,11 @@ export function createMiddleware(
       }).catch((error: unknown) => reportBackground("onClassify callback threw", error));
       return;
     }
-    const classify = (): Promise<BlockResult> => firewall.classify(text, request);
-    report(await (parallel ? firewall.pending.submit(classify) : classify()), text, hook, context);
+    const classify = (): Promise<BlockResult> =>
+      firewall.classify(text, { ...request, ...(signal === undefined ? {} : { signal }) });
+    const result = await (parallel ? firewall.pending.submit(classify, undefined, signal) : classify());
+    signal?.throwIfAborted();
+    report(result, text, hook, context);
   };
 
   const report = (result: BlockResult, text: string, hook: HookLabel, context: VercelStepContext): void => {
@@ -227,7 +236,10 @@ export function createMiddleware(
     throw err;
   };
 
-  const scanPrompt = async (prompt: ReadonlyArray<VercelPromptMessage>): Promise<void> => {
+  const scanPrompt = async (
+    prompt: ReadonlyArray<VercelPromptMessage>,
+    signal?: AbortSignal,
+  ): Promise<void> => {
     if (prompt.length === 0) {
       return;
     }
@@ -240,7 +252,7 @@ export function createMiddleware(
     // toolName is read directly from the Vercel content part.
     if (role === "tool") {
       for (const { text, toolName, toolCallId } of iterateToolResultParts(last)) {
-        await classifyOrBlock(text, HookLabel.TOOL_RESPONSE, { toolName, toolCallId });
+        await classifyOrBlock(text, HookLabel.TOOL_RESPONSE, { toolName, toolCallId }, signal);
       }
       return;
     }
@@ -255,16 +267,16 @@ export function createMiddleware(
     if (!text) {
       return;
     }
-    await classifyOrBlock(text, HookLabel.USER_INPUT);
+    await classifyOrBlock(text, HookLabel.USER_INPUT, undefined, signal);
   };
 
-  const scanGenerateResult = async (result: VercelGenerateResult): Promise<void> => {
+  const scanGenerateResult = async (result: VercelGenerateResult, signal?: AbortSignal): Promise<void> => {
     const content = Array.isArray(result.content) ? result.content : [];
     const text = typeof result.text === "string"
       ? result.text
       : content.filter((part) => part?.type === "text").map((part) => part.text ?? "").join("");
     if (scanOutput && text.length > 0) {
-      await classifyOrBlock(text, HookLabel.LLM_OUTPUT);
+      await classifyOrBlock(text, HookLabel.LLM_OUTPUT, undefined, signal);
     }
     const toolCalls = Array.isArray(result.toolCalls)
       ? result.toolCalls
@@ -280,25 +292,29 @@ export function createMiddleware(
         const toolName = typeof call.toolName === "string" ? call.toolName : undefined;
         const toolCallId = typeof call.toolCallId === "string" ? call.toolCallId : undefined;
         if (args.trim()) {
-          await classifyOrBlock(args, HookLabel.TOOL_CALL, { toolName, toolCallId });
+          await classifyOrBlock(args, HookLabel.TOOL_CALL, { toolName, toolCallId }, signal);
         }
       }
     }
   };
 
   const guarded = async <T>(
-    prompt: ReadonlyArray<VercelPromptMessage>,
+    { prompt = [], abortSignal }: VercelCallParams,
     run: () => PromiseLike<T>,
     discard?: (result: T) => void,
   ): Promise<T> => {
-    if (!scanInput) {
+    const start = (): PromiseLike<T> => {
+      abortSignal?.throwIfAborted();
       return run();
+    };
+    if (scanInput) {
+      abortSignal?.throwIfAborted();
+      if (parallel) {
+        return alongside(scanPrompt(prompt, abortSignal), start, discard);
+      }
+      await scanPrompt(prompt, abortSignal);
     }
-    if (parallel) {
-      return alongside(scanPrompt(prompt), run, discard);
-    }
-    await scanPrompt(prompt);
-    return run();
+    return start();
   };
 
   return {
@@ -309,8 +325,9 @@ export function createMiddleware(
       params,
       doGenerate,
     }: WrapGenerateArgs<TResult>): Promise<TResult> {
-      const result = await guarded(params.prompt ?? [], doGenerate);
-      await scanGenerateResult(result);
+      const result = await guarded(params, doGenerate);
+      params.abortSignal?.throwIfAborted();
+      await scanGenerateResult(result, params.abortSignal);
       return result;
     },
 
@@ -318,7 +335,7 @@ export function createMiddleware(
       params,
       doStream,
     }: WrapStreamArgs<TResult>): Promise<TResult> {
-      const { stream, ...rest } = await guarded(params.prompt ?? [], doStream, (started) => {
+      const { stream, ...rest } = await guarded(params, doStream, (started) => {
         void started.stream.cancel().catch(() => undefined);
       });
       if (!scanOutput) {
@@ -341,7 +358,7 @@ export function createMiddleware(
               return;
             }
             try {
-              await classifyOrBlock(buffered, HookLabel.LLM_OUTPUT);
+              await classifyOrBlock(buffered, HookLabel.LLM_OUTPUT, undefined, params.abortSignal);
             } catch (err) {
               if (err instanceof FirewallBlockedException) {
                 controller.enqueue({ type: "error", error: err });
