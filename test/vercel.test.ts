@@ -32,6 +32,53 @@ function makeFirewall(
 }
 
 describe("Vercel middleware — wrapGenerate", () => {
+  it("passes cancellation through foreground prompt and output classification", async () => {
+    const { firewall } = makeFirewall([{ action: "allow" }]);
+    const abortSignal = new AbortController().signal;
+    await createMiddleware(firewall).wrapGenerate({
+      params: { abortSignal, prompt: [{ role: "user", content: "Hello" }] },
+      doGenerate: async () => ({ text: "Response" }),
+    });
+    expect(firewall.classify).toHaveBeenNthCalledWith(
+      1, "Hello", expect.objectContaining({ hook: HookLabel.USER_INPUT, signal: abortSignal }),
+    );
+    expect(firewall.classify).toHaveBeenNthCalledWith(
+      2, "Response", expect.objectContaining({ hook: HookLabel.LLM_OUTPUT, signal: abortSignal }),
+    );
+  });
+
+  it("keeps the provider from starting when cancellation happens during prompt classification", async () => {
+    const { firewall } = makeFirewall([{ action: "allow" }]);
+    const controller = new AbortController();
+    const reason = new Error("caller canceled");
+    const doGenerate = vi.fn(async () => ({ text: "Response" }));
+    vi.mocked(firewall.classify).mockImplementationOnce(async () => {
+      controller.abort(reason);
+      return { action: "allow" };
+    });
+
+    await expect(createMiddleware(firewall).wrapGenerate({
+      params: { abortSignal: controller.signal, prompt: [{ role: "user", content: "Hello" }] },
+      doGenerate,
+    })).rejects.toBe(reason);
+    expect(doGenerate).not.toHaveBeenCalled();
+  });
+
+  it("returns cancellation when the final classification callback aborts generation", async () => {
+    const { firewall } = makeFirewall([{ action: "allow" }]);
+    const controller = new AbortController();
+    const reason = new Error("caller canceled");
+    const middleware = createMiddleware(firewall, {
+      onClassify: ({ hook }) => {
+        if (hook === HookLabel.LLM_OUTPUT) controller.abort(reason);
+      },
+    });
+    await expect(middleware.wrapGenerate({
+      params: { abortSignal: controller.signal, prompt: [{ role: "user", content: "Hello" }] },
+      doGenerate: async () => ({ text: "Response" }),
+    })).rejects.toBe(reason);
+  });
+
   it("classifies the prompt before calling doGenerate (benign passes)", async () => {
     const { firewall, calls } = makeFirewall([{ action: "allow" }]);
     const middleware = createMiddleware(firewall, { scanOutput: false });

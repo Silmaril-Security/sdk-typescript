@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.9
+
+- Honor caller cancellation during foreground Vercel AI SDK 5 and 6 middleware classification.
+
 ## 1.0.8
 
 - Clarify how batch calls adapt version 1 responses.
