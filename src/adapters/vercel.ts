@@ -202,6 +202,7 @@ export function createMiddleware(
     const result = await (parallel ? firewall.pending.submit(classify, undefined, signal) : classify());
     signal?.throwIfAborted();
     report(result, text, hook, context);
+    signal?.throwIfAborted();
   };
 
   const report = (result: BlockResult, text: string, hook: HookLabel, context: VercelStepContext): void => {
@@ -328,6 +329,7 @@ export function createMiddleware(
       const result = await guarded(params, doGenerate);
       params.abortSignal?.throwIfAborted();
       await scanGenerateResult(result, params.abortSignal);
+      params.abortSignal?.throwIfAborted();
       return result;
     },
 
@@ -338,6 +340,10 @@ export function createMiddleware(
       const { stream, ...rest } = await guarded(params, doStream, (started) => {
         void started.stream.cancel().catch(() => undefined);
       });
+      if (params.abortSignal?.aborted) {
+        void stream.cancel().catch(() => undefined);
+        params.abortSignal.throwIfAborted();
+      }
       if (!scanOutput) {
         return { stream, ...rest } as unknown as TResult;
       }

@@ -64,6 +64,21 @@ describe("Vercel middleware — wrapGenerate", () => {
     expect(doGenerate).not.toHaveBeenCalled();
   });
 
+  it("returns cancellation when the final classification callback aborts generation", async () => {
+    const { firewall } = makeFirewall([{ action: "allow" }]);
+    const controller = new AbortController();
+    const reason = new Error("caller canceled");
+    const middleware = createMiddleware(firewall, {
+      onClassify: ({ hook }) => {
+        if (hook === HookLabel.LLM_OUTPUT) controller.abort(reason);
+      },
+    });
+    await expect(middleware.wrapGenerate({
+      params: { abortSignal: controller.signal, prompt: [{ role: "user", content: "Hello" }] },
+      doGenerate: async () => ({ text: "Response" }),
+    })).rejects.toBe(reason);
+  });
+
   it("classifies the prompt before calling doGenerate (benign passes)", async () => {
     const { firewall, calls } = makeFirewall([{ action: "allow" }]);
     const middleware = createMiddleware(firewall, { scanOutput: false });
