@@ -1031,8 +1031,13 @@ describe("review follow-ups from 2026-12-10", () => {
       .handleChatModelStart!({} as never, [[new HumanMessage("event")]], "00000000-0000-4000-8000-000000000001")
       .catch((caught: unknown) => caught);
 
+    const vercel = await firewall().asMiddleware({ outcomes: respondsWithNothing as never, scanOutput: false })
+      .wrapGenerate({ params: { prompt: [{ role: "user", content: "event" }] }, doGenerate: async () => ({ text: "answer" }) } as never)
+      .catch((caught: unknown) => caught);
+
     expect(protectedCall).toBeInstanceOf(FirewallMiddlewareError);
     expect(callback).toBeInstanceOf(FirewallMiddlewareError);
+    expect(vercel).toBeInstanceOf(FirewallMiddlewareError);
   });
 
   it("treats outcomes: null like no outcomes", async () => {

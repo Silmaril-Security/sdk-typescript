@@ -128,8 +128,9 @@ export function isOutcomesCompatibilityError(error: unknown): error is OutcomesC
  * An outcome handler misused its context: it called `next` twice, after it
  * returned, or with overrides this version does not support; called
  * `respond` with nothing; returned a value the Vercel AI SDK middleware cannot
- * use as a reply; or returned a LangGraph `Command` anywhere but a Deep Agents
- * model turn.
+ * use as a reply; or returned a LangGraph `Command` where it cannot reply: to a
+ * tool call of a protected runnable, or anywhere in the Deep Agents middleware
+ * but the model's turn.
  */
 export class FirewallMiddlewareError extends Error {
   constructor(message: string) {

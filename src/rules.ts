@@ -32,9 +32,7 @@ export function snapshotOutcomes<TResult>(outcomes: Outcomes<TResult> | undefine
 
 /** Options whose outcome rules are a snapshot. */
 export function withOutcomeSnapshot<TOptions extends { readonly outcomes?: Outcomes<any> }>(options: TOptions): TOptions {
-  return options.outcomes === undefined || options.outcomes === null
-    ? { ...options, outcomes: undefined }
-    : { ...options, outcomes: snapshotOutcomes(options.outcomes) };
+  return options.outcomes === undefined ? options : { ...options, outcomes: snapshotOutcomes(options.outcomes) };
 }
 
 /** Merge outcome layers in order: a later layer adds rules and replaces a slug it repeats, in place. */
@@ -148,12 +146,6 @@ export function dispatchOrder(rules: Rules, result: BlockResult): readonly strin
   ];
 }
 
-/**
- * Enforce one Block-mode verdict. A governance block, or a block that names no
- * outcome, ends the call. Otherwise each triggered outcome's handler runs in
- * dispatch order and the last `next()` is `proceed`. A handler that returns
- * nothing without calling `next()` leaves the block standing.
- */
 function replying<TResult>(respond: (content: unknown) => TResult): (content: unknown) => TResult {
   return (content) => {
     if (content === undefined) {
@@ -163,6 +155,12 @@ function replying<TResult>(respond: (content: unknown) => TResult): (content: un
   };
 }
 
+/**
+ * Enforce one Block-mode verdict. A governance block, or a block that names no
+ * outcome, ends the call. Otherwise each triggered outcome's handler runs in
+ * dispatch order and the last `next()` is `proceed`. A handler that returns
+ * nothing without calling `next()` leaves the block standing.
+ */
 export async function runHandlers<TResult>(
   rules: Rules,
   event: Omit<OutcomeContext<TResult>, "outcome">,

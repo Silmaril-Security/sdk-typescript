@@ -83,7 +83,8 @@ export interface OutcomeContext<TResult = unknown> {
   /**
    * The reply that replaces the protected call's result: an adapter's native
    * reply or tool denial, or the content itself in `protect()`. A bare
-   * LangChain.js callback handler cannot reply, so there it blocks.
+   * LangChain.js callback handler cannot reply, so there it blocks. Called
+   * with nothing, it throws `FirewallMiddlewareError`.
    */
   respond(content: unknown): TResult;
 }
