@@ -31,7 +31,7 @@ import type {
   LangChainAdapterOptions,
 } from "../types.js";
 import { validateMode } from "../modes.js";
-import { Deferred, conversationId } from "../pending.js";
+import { Deferred, conversationId, decision } from "../pending.js";
 import { withOutcomeSnapshot } from "../rules.js";
 import { replyText, toolInputOf } from "./enforce.js";
 import {
@@ -342,7 +342,7 @@ async function buildLangChainHandler(
       } else if (!parallel) {
         await check();
       } else if (DEFERRED_LABELS.has(hook)) {
-        const verdict = check(queued);
+        const verdict = decision(() => check(queued));
         deferred.add(threads.root(runId), verdict);
         hold?.add(HOLD, verdict);
       } else {

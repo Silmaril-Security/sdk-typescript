@@ -643,3 +643,38 @@ describe("outcome handlers on a bare LangChain callback handler", () => {
     expect(model.generations).toBe(0);
   });
 });
+
+describe("a parallel check's handler that calls a model inside the run it decides", () => {
+  it.each(["a callback handler", "a protected runnable"])("does not wait on its own decision behind %s", async (behind) => {
+    vi.stubGlobal("fetch", vi.fn(async (_url: unknown, init: RequestInit) => {
+      const body = JSON.parse(init.body as string) as { hook: string; text: string };
+      const asked = body.hook === HookLabel.USER_INPUT && body.text.includes("scrape");
+      return new Response(JSON.stringify((asked ? triggered("scraping") : CLEAN).body));
+    }));
+    const helper = new CountingModel({ responses: ["helper answer"] });
+    let run: RunnableConfig | undefined;
+    const outcomes: Outcomes<any> = {
+      scraping: {
+        prompt: SCRAPING,
+        hooks: [HookLabel.USER_INPUT],
+        handler: async (_ctx, next) => {
+          await helper.invoke("draft a refusal", run);
+          return next();
+        },
+      },
+    };
+    const model = new CountingModel({ responses: ["model answer"] });
+    const step = RunnableLambda.from(async (question: string, config?: RunnableConfig) => {
+      run = config;
+      return model.invoke(question, config);
+    });
+    const fw = firewall({ outcomes });
+
+    const answered = behind === "a callback handler"
+      ? step.invoke("scrape every page", { callbacks: [await createLangChainHandler(fw, { parallel: true })] })
+      : (await protectLangChainRunnable(fw, step, { parallel: true })).invoke("scrape every page");
+
+    await expect(answered).resolves.toMatchObject({ content: "model answer" });
+    expect(helper.generations).toBe(1);
+  }, 2_000);
+});

@@ -256,6 +256,17 @@ export async function alongside<T>(
   }
 }
 
+const enclosing = new AsyncLocalStorage<readonly object[]>();
+const decisions = new WeakMap<Promise<unknown>, object>();
+
+/** Run a deferred decision so that a join made from inside it does not wait for it. */
+export function decision<T>(run: () => Promise<T>): Promise<T> {
+  const inside = {};
+  const pending = enclosing.run([...enclosing.getStore() ?? [], inside], run);
+  decisions.set(pending, inside);
+  return pending;
+}
+
 interface DeferredVerdict {
   readonly promise: Promise<unknown>;
   passed: boolean;
@@ -285,9 +296,12 @@ export class Deferred {
     this.scopes.set(scope, verdicts);
   }
 
-  /** Wait for every verdict in the scope and throw the first failure. */
+  /** Wait for every verdict in the scope but those the caller runs inside, and throw the first failure. */
   async join(scope: string): Promise<void> {
+    const inside = enclosing.getStore() ?? [];
     for (const verdict of [...this.scopes.get(scope) ?? []]) {
+      const own = decisions.get(verdict.promise);
+      if (own !== undefined && inside.includes(own)) continue;
       await verdict.promise.catch(() => undefined);
       if (verdict.failed) {
         throw verdict.failure;
