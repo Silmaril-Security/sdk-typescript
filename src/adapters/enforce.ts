@@ -19,6 +19,8 @@ export interface EnforcementPlan {
   /** Shadow and Warn checks that run detached from the model call. */
   readonly background: boolean;
   readonly parallel: boolean;
+  /** End the call with the caller's abort reason when a verdict or its callback finds the signal aborted. */
+  readonly cancellable?: boolean;
 }
 
 export type Enforce = <T>(
@@ -81,7 +83,9 @@ export function createEnforcer(firewall: Firewall, options: MiddlewareOptions, p
     );
     const result = await (plan.parallel ? firewall.pending.submit(classify, undefined, signal) : classify());
     decided?.();
+    if (plan.cancellable) signal?.throwIfAborted();
     notify(result, check);
+    if (plan.cancellable) signal?.throwIfAborted();
     const built = new Set<unknown>();
     const returned = await firewall.enforce<T>({
       result,

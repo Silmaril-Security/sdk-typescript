@@ -22,6 +22,7 @@ jobs:
       reconcile_release: ${{ steps.plan.outputs.reconcile_release }}
       version: ${{ steps.plan.outputs.version }}
       tag: ${{ steps.plan.outputs.tag }}
+      dist_tag: ${{ steps.plan.outputs.dist_tag }}
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -58,9 +59,14 @@ jobs:
           version="$(node -p "require('./package.json').version")"
           tag="v${version}"
 
-          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([a-zA-Z0-9.-]+)?$ ]]; then
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?$ ]]; then
             echo "::error::Invalid package version: $version"
             exit 1
+          fi
+
+          dist_tag=latest
+          if [[ "$version" == *-* ]]; then
+            dist_tag=next
           fi
 
           if git ls-remote --exit-code --tags origin "refs/tags/${tag}" >/dev/null; then
@@ -105,6 +111,7 @@ jobs:
             echo "reconcile_release=${reconcile_release}"
             echo "version=${version}"
             echo "tag=${tag}"
+            echo "dist_tag=${dist_tag}"
           } >> "$GITHUB_OUTPUT"
 
   build:
@@ -167,7 +174,10 @@ jobs:
         with:
           name: typescript-dist
           path: dist-package
-      - run: npm publish ./dist-package/*.tgz --access public
+      - name: Publish to the selected npm channel
+        env:
+          NPM_DIST_TAG: ${{ needs.plan.outputs.dist_tag }}
+        run: npm publish ./dist-package/*.tgz --access public --tag "$NPM_DIST_TAG"
 
   tag:
     name: Create tag
@@ -210,12 +220,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.plan.outputs.tag }}
+          PRERELEASE: ${{ needs.plan.outputs.dist_tag == 'next' }}
         run: |
           set -euo pipefail
           if response=$(gh api --include "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" 2>&1); then
             echo "Release $TAG already exists; skipping."
           elif [[ "$response" =~ ^HTTP/[0-9.]+[[:space:]]404[[:space:]] ]]; then
-            gh release create "$TAG" --verify-tag --title "$TAG" --notes "Release $TAG"
+            gh release create "$TAG" --verify-tag --title "$TAG" --notes "Release $TAG" --prerelease="$PRERELEASE"
           else
             echo "::error::Could not check GitHub release $TAG."
             printf '%s\n' "$response" >&2

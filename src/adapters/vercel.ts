@@ -52,8 +52,13 @@ interface VercelGenerateResult {
   content?: ReadonlyArray<VercelContentPart & VercelToolCall>;
 }
 
+interface VercelCallParams extends Record<string, unknown> {
+  prompt?: ReadonlyArray<VercelPromptMessage>;
+  abortSignal?: AbortSignal;
+}
+
 interface WrapGenerateArgs<TResult extends VercelGenerateResult & Record<string, unknown>> {
-  params: { prompt?: ReadonlyArray<VercelPromptMessage> } & Record<string, unknown>;
+  params: VercelCallParams;
   doGenerate: () => PromiseLike<TResult>;
   model?: WrappedModel;
 }
@@ -61,7 +66,7 @@ interface WrapGenerateArgs<TResult extends VercelGenerateResult & Record<string,
 interface WrapStreamArgs<
   TResult extends { stream: ReadableStream<unknown> } & Record<string, unknown>,
 > {
-  params: { prompt?: ReadonlyArray<VercelPromptMessage> } & Record<string, unknown>;
+  params: VercelCallParams;
   doStream: () => PromiseLike<TResult>;
   model?: WrappedModel;
 }
@@ -262,22 +267,27 @@ export function createMiddleware(
   );
   const background = (requestedMode === "shadow" || requestedMode === "warn") && options.failOpen !== false;
   firewall.declaredRules(options.outcomes);
-  const enforce = createEnforcer(firewall, options, { mode: requestedMode, background, parallel });
+  const enforce = createEnforcer(firewall, options, { mode: requestedMode, background, parallel, cancellable: true });
   const holdsOutput = (requestedMode === undefined || requestedMode === "block")
     && firewall.rules(HookLabel.LLM_OUTPUT, options.outcomes).size > 0;
 
   const guarded = async <T>(
-    params: { prompt?: ReadonlyArray<VercelPromptMessage>; abortSignal?: AbortSignal },
+    params: VercelCallParams,
     run: () => PromiseLike<T>,
     respond: (content: unknown) => T,
     discard?: (result: T) => void,
   ): Promise<T> => {
-    if (!scanInput) {
+    const start = (): PromiseLike<T> => {
+      params.abortSignal?.throwIfAborted();
       return run();
+    };
+    if (!scanInput) {
+      return start();
     }
+    params.abortSignal?.throwIfAborted();
     return alongside(
       (join, decided) => enforce(promptChecks(params.prompt ?? []), join, respond, params.abortSignal, decided),
-      run,
+      start,
       parallel,
       discard,
       (reason) => abortUpstream(params, reason),
@@ -313,12 +323,15 @@ export function createMiddleware(
       if (result !== generated) {
         return result;
       }
-      return enforce(
+      params.abortSignal?.throwIfAborted();
+      const checked = await enforce(
         resultChecks(result, scanOutput, options.scanToolCalls ?? false),
         async () => result,
         (content) => withReply(result, replyText(content)),
-        params.abortSignal as AbortSignal | undefined,
+        params.abortSignal,
       );
+      params.abortSignal?.throwIfAborted();
+      return checked;
     },
 
     async wrapStream<TResult extends { stream: ReadableStream<unknown> } & Record<string, unknown>>({
@@ -338,7 +351,14 @@ export function createMiddleware(
           void discarded.stream.cancel().catch(() => undefined);
         },
       );
-      if (!scanOutput || started !== streamed) {
+      if (started !== streamed) {
+        return started;
+      }
+      if (params.abortSignal?.aborted) {
+        void started.stream.cancel().catch(() => undefined);
+        params.abortSignal.throwIfAborted();
+      }
+      if (!scanOutput) {
         return started;
       }
       const { stream, ...rest } = started;
@@ -379,7 +399,7 @@ export function createMiddleware(
                 [{ text: buffered, hook: HookLabel.LLM_OUTPUT }],
                 async () => release,
                 (content) => release.flatMap(repliedTurn(replyText(content))),
-                params.abortSignal as AbortSignal | undefined,
+                params.abortSignal,
               );
               parts.forEach((chunk) => controller.enqueue(chunk));
             } catch (err) {
