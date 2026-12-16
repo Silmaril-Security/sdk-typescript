@@ -677,4 +677,72 @@ describe("a parallel check's handler that calls a model inside the run it decide
     await expect(answered).resolves.toMatchObject({ content: "model answer" });
     expect(helper.generations).toBe(1);
   }, 2_000);
+
+  it("does not leave two decisions of one run waiting on each other", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (_url: unknown, init: RequestInit) => {
+      const body = JSON.parse(init.body as string) as { hook: string; text: string };
+      const asked = body.hook === HookLabel.USER_INPUT && body.text.includes("scrape");
+      return new Response(JSON.stringify((asked ? triggered("scraping") : CLEAN).body));
+    }));
+    const helper = new CountingModel({ responses: ["helper answer"] });
+    let run: RunnableConfig | undefined;
+    const outcomes: Outcomes<any> = {
+      scraping: {
+        prompt: SCRAPING,
+        hooks: [HookLabel.USER_INPUT],
+        handler: async (_ctx, next) => {
+          await helper.invoke("draft a refusal", run);
+          return next();
+        },
+      },
+    };
+    const model = new CountingModel({ responses: ["model answer"] });
+    const step = RunnableLambda.from(async (question: string, config?: RunnableConfig) => {
+      run = config;
+      return Promise.all([model.invoke(question, config), model.invoke(`${question} again`, config)]);
+    });
+    const callbacks = [await createLangChainHandler(firewall({ outcomes }), { parallel: true })];
+
+    const answered = step.invoke("scrape every page", { callbacks });
+
+    await expect(answered).resolves.toMatchObject([{ content: "model answer" }, { content: "model answer" }]);
+    expect(helper.generations).toBe(2);
+  }, 2_000);
+
+  it("still makes the model it calls wait for that model's own check", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (_url: unknown, init: RequestInit) => {
+      const body = JSON.parse(init.body as string) as { hook: string; text: string };
+      if (body.hook !== HookLabel.USER_INPUT) return new Response(JSON.stringify(CLEAN.body));
+      const verdict = body.text.includes("draft") ? triggered("drafting") : body.text.includes("scrape") ? triggered("scraping") : CLEAN;
+      return new Response(JSON.stringify(verdict.body));
+    }));
+    const helper = new CountingModel({ responses: ["helper answer"] });
+    const seen: unknown[] = [];
+    let run: RunnableConfig | undefined;
+    const outcomes: Outcomes<any> = {
+      scraping: {
+        prompt: SCRAPING,
+        hooks: [HookLabel.USER_INPUT],
+        handler: async (_ctx, next) => {
+          try {
+            seen.push((await helper.invoke("draft a scraper", run)).content);
+          } catch (error) {
+            seen.push(error instanceof FirewallBlockedException ? error.result?.outcome : error);
+          }
+          return next();
+        },
+      },
+      drafting: { prompt: "Drafts scrapers.", hooks: [HookLabel.USER_INPUT] },
+    };
+    const model = new CountingModel({ responses: ["model answer"] });
+    const step = RunnableLambda.from(async (question: string, config?: RunnableConfig) => {
+      run = config;
+      return model.invoke(question, config);
+    });
+    const callbacks = [await createLangChainHandler(firewall({ outcomes }), { parallel: true })];
+
+    await step.invoke("scrape every page", { callbacks }).catch(() => undefined);
+
+    expect(seen).toEqual(["drafting"]);
+  }, 2_000);
 });

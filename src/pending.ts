@@ -210,7 +210,8 @@ export class PendingVerdicts {
  * calling `join`, or with a replacement, and calls `decided` when its verdict
  * arrives. Until then a parallel operation's failure ends the call at once;
  * after it the failure reaches the handlers through `join`. An operation whose
- * result was not returned is aborted and its result discarded.
+ * result was not returned is aborted, unless it has already failed, and its
+ * result discarded.
  */
 export async function alongside<T>(
   decide: (join: () => Promise<T>, decided: () => void) => Promise<T>,
@@ -257,18 +258,16 @@ export async function alongside<T>(
 }
 
 const enclosing = new AsyncLocalStorage<readonly object[]>();
-const decisions = new WeakMap<Promise<unknown>, object>();
 
-/** Run a deferred decision so that a join made from inside it does not wait for it. */
+/** Run a deferred decision so that a join made from inside it waits only for verdicts deferred inside it. */
 export function decision<T>(run: () => Promise<T>): Promise<T> {
-  const inside = {};
-  const pending = enclosing.run([...enclosing.getStore() ?? [], inside], run);
-  decisions.set(pending, inside);
-  return pending;
+  return enclosing.run([...enclosing.getStore() ?? [], {}], run);
 }
 
 interface DeferredVerdict {
   readonly promise: Promise<unknown>;
+  /** The decisions the verdict was deferred inside. */
+  readonly origin: readonly object[];
   passed: boolean;
   failed: boolean;
   failure: unknown;
@@ -283,7 +282,9 @@ export class Deferred {
   private readonly scopes = new Map<string, DeferredVerdict[]>();
 
   add(scope: string, promise: Promise<unknown>): void {
-    const verdict: DeferredVerdict = { promise, passed: false, failed: false, failure: undefined };
+    const verdict: DeferredVerdict = {
+      promise, origin: enclosing.getStore() ?? [], passed: false, failed: false, failure: undefined,
+    };
     promise.then(
       () => { verdict.passed = true; },
       (error: unknown) => {
@@ -296,12 +297,14 @@ export class Deferred {
     this.scopes.set(scope, verdicts);
   }
 
-  /** Wait for every verdict in the scope but those the caller runs inside, and throw the first failure. */
+  /**
+   * Wait for the scope's verdicts and throw the first failure. A join made from
+   * inside a decision waits only for the verdicts deferred inside it.
+   */
   async join(scope: string): Promise<void> {
     const inside = enclosing.getStore() ?? [];
     for (const verdict of [...this.scopes.get(scope) ?? []]) {
-      const own = decisions.get(verdict.promise);
-      if (own !== undefined && inside.includes(own)) continue;
+      if (!inside.every((entered) => verdict.origin.includes(entered))) continue;
       await verdict.promise.catch(() => undefined);
       if (verdict.failed) {
         throw verdict.failure;
