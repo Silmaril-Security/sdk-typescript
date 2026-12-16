@@ -378,11 +378,20 @@ describe("a deployment that did not evaluate custom outcomes", () => {
     'outcome slug "x" is already defined by the tenant\'s default outcomes',
     'outcome slug "x" collides with the tenant\'s active legacy outcomes',
     "default and request outcomes together exceed 16 rules",
+    "Outcomes exceed 16 rules",
     "custom outcomes need an authenticated organization or API key",
     "outcome options take 1100 tokens; at most 1024 are allowed",
     'Failed to deserialize the JSON body into the target type: outcomes: outcomes contains "x" more than once at line 1 column 40',
   ])("reads the 422 %j as a refusal of the outcomes", async (detail) => {
     runtime({ status: 422, body: { detail } });
+
+    const error = await firewall({ outcomes: { scraping: SCRAPING } }).classify("event").catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(OutcomesCompatibilityError);
+  });
+
+  it("reads a 422 whose message names outcomes as a refusal of the outcomes", async () => {
+    runtime({ status: 422, body: { message: "Custom outcomes are not accepted here" } });
 
     const error = await firewall({ outcomes: { scraping: SCRAPING } }).classify("event").catch((caught: unknown) => caught);
 

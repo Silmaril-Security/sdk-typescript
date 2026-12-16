@@ -87,6 +87,8 @@ const CIRCULAR_PART_BYTES = 1024;
  * and a fixed overhead. A part with a circular reference, which JSON cannot
  * hold, is counted at a fixed size so it still reaches the caller.
  */
+const TURN_FRAME_PARTS: ReadonlySet<string | undefined> = new Set(["stream-start", "response-metadata", "raw", "finish", "error"]);
+
 function heldPartSize(part: unknown): number {
   let binary = 0;
   let serialized: string | undefined;
@@ -372,9 +374,9 @@ export function createMiddleware(
             const part = chunk as StreamPart;
             if (part && part.type === "text-delta") {
               buffered += part.textDelta ?? part.delta ?? "";
-              if (holdsOutput) {
-                held ??= [];
-              }
+            }
+            if (holdsOutput && held === undefined && part && !TURN_FRAME_PARTS.has(part.type)) {
+              held = [];
             }
             if (held === undefined) {
               controller.enqueue(chunk);
@@ -404,13 +406,8 @@ export function createMiddleware(
               parts.forEach((chunk) => controller.enqueue(chunk));
             } catch (err) {
               if (err instanceof FirewallBlockedException) {
-                const unstarted = new Set(release.flatMap((chunk) => {
-                  const part = chunk as StreamPart;
-                  return part?.type === "text-start" ? [part.id] : [];
-                }));
                 for (const chunk of release) {
-                  const part = chunk as StreamPart;
-                  if (part?.type === "finish" || (part?.type === "text-end" && !unstarted.has(part.id))) {
+                  if ((chunk as StreamPart)?.type === "finish") {
                     controller.enqueue(chunk);
                   }
                 }

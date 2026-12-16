@@ -223,7 +223,7 @@ function blockResultFromDecision(
   });
 }
 
-const OUTCOME_REFUSAL = /\b(custom )?outcomes?\b/;
+const OUTCOME_REFUSAL = /\boutcomes?\b/i;
 
 function errorBody(error: SilmarilApiError): unknown {
   try {
@@ -245,11 +245,12 @@ function refusesOutcomes(error: unknown): error is SilmarilApiError {
   }
   const refusal = errorBody(error);
   if (!isRecord(refusal)) return false;
-  const { detail } = refusal;
-  return typeof detail === "string"
-    ? OUTCOME_REFUSAL.test(detail)
-    : Array.isArray(detail)
-      && detail.some((entry) => isRecord(entry) && Array.isArray(entry.loc) && entry.loc.includes("outcomes"));
+  const { detail, message } = refusal;
+  if (Array.isArray(detail)) {
+    return detail.some((entry) => isRecord(entry) && Array.isArray(entry.loc) && entry.loc.includes("outcomes"));
+  }
+  const reason = typeof detail === "string" ? detail : message;
+  return typeof reason === "string" && OUTCOME_REFUSAL.test(reason);
 }
 
 function missingRoute(error: unknown): error is SilmarilApiError {

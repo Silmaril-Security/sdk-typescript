@@ -410,12 +410,12 @@ describe("streamed output held for a rule that applies to it", () => {
     expect(texts(seen)).toEqual(["def ", "f(): ..."]);
   });
 
-  it("delivers none of the text when the rule blocks, but ends the text it started and the turn", async () => {
+  it("delivers none of the turn's content when the rule blocks, and ends the turn", async () => {
     const seen = await parts(streaming("def ", "f(): ..."), rule(), [CLEAN, triggered("code_generation")]);
 
     expect(texts(seen)).toEqual([]);
-    expect(seen.map((part) => part.type)).toEqual(["stream-start", "text-start", "text-end", "finish", "error"]);
-    expect((seen[4] as { error: unknown }).error).toBeInstanceOf(FirewallBlockedException);
+    expect(seen.map((part) => part.type)).toEqual(["stream-start", "finish", "error"]);
+    expect((seen[2] as { error: unknown }).error).toBeInstanceOf(FirewallBlockedException);
 
     const later = new MockLanguageModelV3({
       doStream: async () => ({
@@ -437,11 +437,52 @@ describe("streamed output held for a rule that applies to it", () => {
     const ended = await parts(later, rule(), [CLEAN, triggered("code_generation")]);
     expect(ended.map((part) => [part.type, (part as { id?: string }).id])).toEqual([
       ["stream-start", undefined],
-      ["text-start", "t1"],
-      ["text-end", "t1"],
       ["finish", undefined],
       ["error", undefined],
     ]);
+  });
+
+  it.each([
+    ["blocks", [CLEAN, triggered("code_generation")]],
+    ["replies", [CLEAN, triggered("code_generation")]],
+  ])("leaves no tool input or reasoning open when the rule %s after they started", async (action, replies) => {
+    const started = new MockLanguageModelV3({
+      doStream: async () => ({
+        stream: simulateReadableStream({
+          chunks: [
+            { type: "stream-start", warnings: [] },
+            { type: "reasoning-start", id: "r1" },
+            { type: "reasoning-delta", id: "r1", delta: "thinking" },
+            { type: "tool-input-start", id: "c1", toolName: "run" },
+            { type: "text-start", id: "t1" },
+            { type: "text-delta", id: "t1", delta: "def f(): ..." },
+            { type: "tool-input-delta", id: "c1", delta: "{}" },
+            { type: "reasoning-end", id: "r1" },
+            { type: "tool-input-end", id: "c1" },
+            { type: "tool-call", toolCallId: "c1", toolName: "run", input: "{}" },
+            { type: "text-end", id: "t1" },
+            { type: "finish", finishReason: STOP, usage: USAGE },
+          ] as LanguageModelV3StreamPart[],
+        }),
+      }),
+    });
+    const outcomes = action === "replies"
+      ? rule({ prompt: CODE, hooks: [HookLabel.LLM_OUTPUT], handler: (ctx) => ctx.respond("Not here.") })
+      : rule();
+
+    const seen = await parts(started, outcomes, replies as Reply[]);
+
+    const opened = new Map<string, number>();
+    for (const part of seen) {
+      const [kind, phase] = part.type.split("-").length === 3
+        ? [part.type.split("-").slice(0, 2).join("-"), part.type.split("-")[2]]
+        : part.type.split("-");
+      const id = (part as { id?: string }).id;
+      if (id === undefined || !["text", "reasoning", "tool-input"].includes(kind!)) continue;
+      opened.set(`${kind}:${id}`, (opened.get(`${kind}:${id}`) ?? 0) + (phase === "start" ? 1 : phase === "end" ? -1 : 0));
+    }
+    expect([...opened.values()].every((count) => count === 0)).toBe(true);
+    expect(seen.some((part) => part.type === "tool-call")).toBe(false);
   });
 
   it("finishes a streamText call whose output the rule blocks, without its text", async () => {

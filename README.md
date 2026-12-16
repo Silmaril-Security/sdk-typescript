@@ -445,9 +445,11 @@ What `ctx.respond(content)` becomes:
 In the Vercel AI SDK middleware with `parallel: true`, a reply or an error from
 an input handler aborts the model call that was started beside the check.
 
-The Vercel AI SDK 5 and 6 middleware holds streamed text until its verdict only
-in Block mode, and only when a rule applies to `llm_output`; otherwise text
-passes through as it arrives. A custom outcome without `hooks` applies to
+The Vercel AI SDK 5 and 6 middleware holds a streamed turn from its first
+content part (text, reasoning, tool input or a file) until its verdict, only in
+Block mode, and only when a rule applies to `llm_output`; otherwise the turn
+passes through as it arrives. So a block or a reply never leaves a text,
+reasoning or tool-input block started without its end. A custom outcome without `hooks` applies to
 `llm_output` too, so with one configured every streamed answer is held. Held
 stream parts are limited to 32 MiB in total, counted by their JSON size. That
 middleware checks tool calls in `generateText` only; streamed tool calls are
@@ -458,8 +460,9 @@ checked by the AI SDK 7 middleware.
 When a call sends custom outcomes and the deployment answers without evaluating
 them, or refuses them as invalid, the SDK throws `OutcomesCompatibilityError`
 instead of treating the answer as a pass, including a version 1 response from
-`/v2/classify`. A refusal is a 422 whose `detail` names `outcome` or
-`outcomes` as a word, or lists an error located in `outcomes`. When
+`/v2/classify`. A refusal is a 422 whose `detail`, or `message` when it has
+no `detail`, names `outcome` or `outcomes` as a word in any case, or lists an
+error located in `outcomes`. When
 `/v2/classify` is missing, answering 404 or 405, or 403 with API Gateway's
 `Missing Authentication Token`, the error's `cause` is that response; the call
 is not sent to `/classify`, and the next call tries `/v2/classify` again. Any
