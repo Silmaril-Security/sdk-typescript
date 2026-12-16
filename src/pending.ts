@@ -266,8 +266,7 @@ export function decision<T>(run: () => Promise<T>): Promise<T> {
 
 interface DeferredVerdict {
   readonly promise: Promise<unknown>;
-  /** The decisions the verdict was deferred inside. */
-  readonly origin: readonly object[];
+  readonly deferredInside: readonly object[];
   passed: boolean;
   failed: boolean;
   failure: unknown;
@@ -283,7 +282,7 @@ export class Deferred {
 
   add(scope: string, promise: Promise<unknown>): void {
     const verdict: DeferredVerdict = {
-      promise, origin: enclosing.getStore() ?? [], passed: false, failed: false, failure: undefined,
+      promise, deferredInside: enclosing.getStore() ?? [], passed: false, failed: false, failure: undefined,
     };
     promise.then(
       () => { verdict.passed = true; },
@@ -304,7 +303,7 @@ export class Deferred {
   async join(scope: string): Promise<void> {
     const inside = enclosing.getStore() ?? [];
     for (const verdict of [...this.scopes.get(scope) ?? []]) {
-      if (!inside.every((entered) => verdict.origin.includes(entered))) continue;
+      if (!inside.every((entered) => verdict.deferredInside.includes(entered))) continue;
       await verdict.promise.catch(() => undefined);
       if (verdict.failed) {
         throw verdict.failure;

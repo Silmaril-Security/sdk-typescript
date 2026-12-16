@@ -741,8 +741,10 @@ describe("a parallel check's handler that calls a model inside the run it decide
     });
     const callbacks = [await createLangChainHandler(firewall({ outcomes }), { parallel: true })];
 
-    await step.invoke("scrape every page", { callbacks }).catch(() => undefined);
+    const outer = await step.invoke("scrape every page", { callbacks }).catch((error: unknown) => error);
 
     expect(seen).toEqual(["drafting"]);
+    expect(outer).toBeInstanceOf(FirewallBlockedException);
+    expect((outer as FirewallBlockedException).result?.outcome).toBe("drafting");
   }, 2_000);
 });
