@@ -31,9 +31,11 @@
   deployment that did not evaluate them. A later `flush()` does not.
 - `protectLangChainRunnable` returns a handler's reply from `invoke()`, `stream()`
   and each item of `batch()`, as a chat model's message or chunk when it
-  protects one. A reply to a step nested inside a protected runnable that is
-  neither a chat model nor a tool blocks instead. `batch()` keeps to the
-  `maxConcurrency` of the runnable's config.
+  protects one. A reply is returned by the protected runnable it was raised
+  for, so a protected model called inside a protected tool does not take the
+  tool's reply as its own answer. A reply to a step nested inside a protected
+  runnable that is neither a chat model nor a tool blocks instead. `batch()`
+  keeps to the `maxConcurrency` of the runnable's config.
 - The Vercel AI SDK middleware now aborts a model call started beside an input
   check when that check blocks, replies, or fails. On Node.js without
   `AbortSignal.any`, it stops following the caller's signal once the call ends. The AI SDK 5 and 6 middleware

@@ -50,7 +50,7 @@ import { verdictKey, type KeyedMessage } from "../verdicts.js";
  * the outcome would have been.
  */
 class OutcomeReply extends FirewallBlockedException {
-  constructor(blocked: FirewallBlockedException, readonly content: unknown) {
+  constructor(blocked: FirewallBlockedException, readonly content: unknown, readonly answerer: unknown) {
     super({
       promptText: blocked.promptText,
       ...(blocked.runId === undefined ? {} : { runId: blocked.runId }),
@@ -248,14 +248,14 @@ async function buildLangChainHandler(
       },
       respond: (content: unknown) => {
         if (!answers) throw blocked();
-        return new OutcomeReply(blocked(), content);
+        return new OutcomeReply(blocked(), content, handler);
       },
     }, async () => undefined);
     if (returned instanceof OutcomeReply) {
       throw returned;
     }
     if (returned !== undefined) {
-      throw answers ? new OutcomeReply(blocked(), returned) : blocked();
+      throw answers ? new OutcomeReply(blocked(), returned, handler) : blocked();
     }
     return result.action === "allow" || (requestedMode ?? result.mode ?? "block") !== "block";
   };
@@ -736,8 +736,10 @@ export async function protectLangChainRunnable<RunInput, RunOutput, CallOptions 
   const llm = modelType(inner) === "base_llm";
   const tool = isTool(inner);
   const toolName = tool ? (inner as { name?: string }).name : undefined;
-  const replied = (error: unknown, streamed: boolean, call?: ToolCallIdentity): RunOutput => {
-    if (!(error instanceof OutcomeReply)) throw error;
+  const replied = (
+    error: unknown, answerers: readonly unknown[], streamed: boolean, call?: ToolCallIdentity,
+  ): RunOutput => {
+    if (!(error instanceof OutcomeReply) || !answerers.includes(error.answerer)) throw error;
     const { content } = error;
     if (tool && call !== undefined) {
       if ((content as { lg_name?: unknown } | null)?.lg_name === "Command") {
@@ -798,6 +800,7 @@ export async function protectLangChainRunnable<RunInput, RunOutput, CallOptions 
       const config = await scoped._mergeConfig(...configs);
       return {
         config,
+        created,
         holds: created.flatMap((handler) => handlerHolds.get(handler) ?? []),
         dispose: () => { for (const handler of created) handlerCleanups.get(handler)?.(); },
       };
@@ -807,7 +810,7 @@ export async function protectLangChainRunnable<RunInput, RunOutput, CallOptions 
       try {
         return await this.bound.invoke(input, scoped.config);
       } catch (error) {
-        return replied(error, false, toolCallOf(input, options));
+        return replied(error, scoped.created, false, toolCallOf(input, options));
       } finally {
         scoped.dispose();
       }
@@ -844,7 +847,7 @@ export async function protectLangChainRunnable<RunInput, RunOutput, CallOptions 
         upstream = await this.bound.stream(input, scoped.config);
       } catch (error) {
         scoped.dispose();
-        const reply = replied(error, true, toolCallOf(input, options));
+        const reply = replied(error, scoped.created, true, toolCallOf(input, options));
         return IterableReadableStream.fromAsyncGenerator((async function* () {
           yield reply;
         })());
@@ -858,7 +861,7 @@ export async function protectLangChainRunnable<RunInput, RunOutput, CallOptions 
           }
         } catch (error) {
           if (delivered) throw error;
-          yield replied(error, true, toolCallOf(input, options));
+          yield replied(error, scoped.created, true, toolCallOf(input, options));
         } finally {
           scoped.dispose();
         }
@@ -894,7 +897,7 @@ export async function protectLangChainRunnable<RunInput, RunOutput, CallOptions 
         }
       } catch (error) {
         if (delivered) throw error;
-        yield replied(error, true, toolCallOf(merged, options));
+        yield replied(error, scoped.created, true, toolCallOf(merged, options));
       } finally {
         scoped.dispose();
       }

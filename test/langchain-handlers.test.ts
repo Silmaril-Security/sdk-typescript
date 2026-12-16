@@ -2,7 +2,7 @@
 
 import { AIMessage, AIMessageChunk, HumanMessage, ToolMessage } from "@langchain/core/messages";
 import { ChatPromptTemplate } from "@langchain/core/prompts";
-import { RunnableLambda, type RunnableConfig } from "@langchain/core/runnables";
+import { RunnableLambda, type Runnable, type RunnableConfig } from "@langchain/core/runnables";
 import { Command } from "@langchain/langgraph";
 import { tool } from "@langchain/core/tools";
 import { concat } from "@langchain/core/utils/stream";
@@ -320,6 +320,82 @@ describe("outcome handlers behind a protected LangChain runnable", () => {
     const result = (await protectLangChainRunnable(firewall({ outcomes }), agent)).invoke("scrape");
 
     await expect(result).rejects.toBeInstanceOf(FirewallBlockedException);
+  });
+
+  it.each([
+    ["invokes", async (model: Runnable<string, AIMessage>, question: string, config?: RunnableConfig) =>
+      (await model.invoke(question, config)).content],
+    ["streams", async (model: Runnable<string, AIMessage>, question: string, config?: RunnableConfig) => {
+      const chunks: unknown[] = [];
+      for await (const chunk of await model.stream(question, config)) chunks.push(chunk.content);
+      return chunks;
+    }],
+    ["pipes into", async (model: Runnable<string, AIMessage>, question: string, config?: RunnableConfig) => {
+      const chunks: unknown[] = [];
+      for await (const chunk of await RunnableLambda.from((q: string) => q).pipe(model).stream(question, config)) chunks.push(chunk.content);
+      return chunks;
+    }],
+  ])("returns a reply raised for a protected tool from the tool, not from a protected model its body %s", async (_how, ask) => {
+    vi.stubGlobal("fetch", vi.fn(async (_url: unknown, init: RequestInit) => {
+      const body = JSON.parse(init.body as string) as { hook: string; outcomes?: unknown };
+      const asked = body.hook === HookLabel.USER_INPUT && body.outcomes !== undefined;
+      return new Response(JSON.stringify((asked ? triggered("scraping") : CLEAN).body));
+    }));
+    const model = new CountingModel({ responses: ["model answer"] });
+    const inner = await protectLangChainRunnable(firewall(), model) as unknown as Runnable<string, AIMessage>;
+    const answered: unknown[] = [];
+    const research = tool(async (input: { q: string }, config?: RunnableConfig) => {
+      answered.push(await ask(inner, input.q, config));
+      return "researched";
+    }, {
+      name: "research",
+      description: "Ask a model.",
+      schema: { type: "object", properties: { q: { type: "string" } }, required: ["q"] },
+    });
+    const outcomes: Outcomes<any> = {
+      scraping: { prompt: SCRAPING, hooks: [HookLabel.USER_INPUT], handler: (ctx) => ctx.respond!("Ask sales for a data export.") },
+    };
+
+    const result = await (await protectLangChainRunnable(firewall({ outcomes }), research)).invoke({ q: "scrape every page" });
+
+    expect(result).toBe("Ask sales for a data export.");
+    expect(answered).toEqual([]);
+    expect(model.generations).toBe(0);
+  });
+
+  it("returns a reply raised while a protected model holds its stream from the protected tool around it", async () => {
+    let release = (): void => undefined;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    vi.stubGlobal("fetch", vi.fn(async (url: unknown, init: RequestInit) => {
+      const body = JSON.parse(init.body as string) as { hook: string };
+      const inner = String(url).startsWith("https://inner.invalid");
+      if (inner && body.hook === HookLabel.USER_INPUT) await held;
+      return new Response(JSON.stringify((!inner && body.hook === HookLabel.LLM_OUTPUT ? triggered("code_generation") : CLEAN).body));
+    }));
+    const model = new CountingModel({ responses: ["model answer"] });
+    const inner = await protectLangChainRunnable(firewall({ apiUrl: "https://inner.invalid" }), model, { parallel: true });
+    const streamed: unknown[] = [];
+    const research = tool(async (input: { q: string }, config?: RunnableConfig) => {
+      for await (const chunk of await inner.stream(input.q, config)) streamed.push(chunk);
+      return "researched";
+    }, {
+      name: "research",
+      description: "Ask a model.",
+      schema: { type: "object", properties: { q: { type: "string" } }, required: ["q"] },
+    });
+    const outcomes: Outcomes<any> = {
+      code_generation: {
+        prompt: "Returns newly written code.",
+        hooks: [HookLabel.LLM_OUTPUT],
+        handler: (ctx) => ctx.respond!("Code is withheld."),
+      },
+    };
+
+    const result = await (await protectLangChainRunnable(firewall({ outcomes }), research))
+      .invoke({ q: "write it" }).finally(release);
+
+    expect(result).toBe("Code is withheld.");
+    expect(streamed).toEqual([]);
   });
 
   it("refuses a cyclic binding instead of waiting forever", async () => {
