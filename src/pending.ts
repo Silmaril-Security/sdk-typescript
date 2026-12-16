@@ -221,10 +221,17 @@ export async function alongside<T>(
 ): Promise<T> {
   let produced: { readonly value: T } | undefined;
   let running: Promise<T> | undefined;
-  const start = (): Promise<T> => running ??= Promise.resolve().then(run).then((value) => {
-    produced = { value };
-    return value;
-  });
+  let rejected = false;
+  const start = (): Promise<T> => running ??= Promise.resolve().then(run).then(
+    (value) => {
+      produced = { value };
+      return value;
+    },
+    (error: unknown) => {
+      rejected = true;
+      throw error;
+    },
+  );
   let decided = !parallel;
   const failed = parallel
     ? new Promise<never>((_resolve, reject) => start().catch((error: unknown) => {
@@ -234,7 +241,7 @@ export async function alongside<T>(
   failed.catch(() => undefined);
   const drop = (reason: unknown): void => {
     if (running === undefined) return;
-    abort(reason);
+    if (!rejected) abort(reason);
     running.then(discard, () => undefined);
   };
   try {

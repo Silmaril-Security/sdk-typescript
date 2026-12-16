@@ -266,6 +266,27 @@ describe.each<[string, Create]>([
     await expect(outcome).rejects.toBeInstanceOf(FirewallBlockedException);
     await cancellation;
   });
+
+  it("still reports the input verdict when the model call beside the check fails first", async () => {
+    const gated = gatedFirewall();
+    const onClassify = vi.fn();
+    const onBlocked = vi.fn();
+    const middleware = create(gated.firewall, { parallel: true, onClassify, onBlocked });
+    const params = await middleware.transformParams<{ prompt: typeof PROMPT; abortSignal?: AbortSignal }>({
+      params: { prompt: PROMPT },
+    });
+
+    await expect(middleware.wrapGenerate({
+      params, doGenerate: async () => { throw new Error("provider down"); },
+    } as never)).rejects.toThrow("provider down");
+    await gated.arrived(1);
+    gated.calls[0]!.resolve("block");
+    await settleQueue();
+
+    expect(params.abortSignal?.aborted).toBe(false);
+    expect(onClassify).toHaveBeenCalledWith(expect.objectContaining({ hook: HookLabel.USER_INPUT, blocked: true }));
+    expect(onBlocked).toHaveBeenCalledOnce();
+  });
 });
 
 describe.each<[string, Create]>([
