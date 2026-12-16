@@ -26,6 +26,7 @@ interface WireDecision {
   readonly confidence: string | null;
   readonly severity: string | null;
   readonly outcome: string | null;
+  readonly outcomes: unknown;
   readonly governance: WireGovernance | null;
   readonly model_id: string | null;
 }
@@ -42,6 +43,7 @@ interface ContractCase {
   readonly adapted: WireResponse;
 }
 
+// Classify 2.1 fixtures from SilmarilFirewall at 68a78a71474a1a2b5e6eb07625f9622a67c0cdf4.
 const CONTRACT = new URL("./contracts/classify/v2/", import.meta.url);
 const CASES_BYTES = readFileSync(new URL("cases.json", CONTRACT));
 const CASES = JSON.parse(CASES_BYTES.toString("utf8")) as readonly ContractCase[];
@@ -61,7 +63,7 @@ function expectedGovernance(governance: WireGovernance): GovernanceDecision {
 }
 
 function expectedResults(response: WireResponse): BlockResult[] {
-  return response.results.map(({ action, governance, model_id: modelId, ...evidence }) => ({
+  return response.results.map(({ action, governance, model_id: modelId, outcomes: _outcomes, ...evidence }) => ({
     action,
     ...Object.fromEntries(Object.entries(evidence).filter(([, value]) => value !== null)),
     ...(governance === null ? {} : { governance: expectedGovernance(governance) }),
@@ -74,7 +76,7 @@ function parse(response: WireResponse): BlockResult[] {
   return blockResultsFromResponse(response, response.results.length, undefined, response.review);
 }
 
-describe("classify contract 2.0.0", () => {
+describe("classify contract 2.1.0 compatibility", () => {
   it("vendors cases.json with the digest pinned by SHA256SUMS", () => {
     const pinned = new Map(
       readFileSync(new URL("SHA256SUMS", CONTRACT), "utf8")
@@ -130,7 +132,9 @@ describe("classify contract 2.0.0", () => {
     });
 
     it("adapts the version 1 body to the adapted body", () => {
-      expect(adaptVersion1Response(v1)).toStrictEqual(adapted);
+      // The SDK 1.0 fallback produces only the fields it exposes.
+      const results = adapted.results.map(({ outcomes: _outcomes, ...result }) => result);
+      expect(adaptVersion1Response(v1)).toStrictEqual({ ...adapted, results });
     });
 
     it("parses the adapted body into the version 2 decisions without judge evidence", () => {
