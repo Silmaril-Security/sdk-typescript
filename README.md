@@ -446,7 +446,8 @@ In the Vercel AI SDK middleware with `parallel: true`, a reply or an error from
 an input handler aborts the model call that was started beside the check.
 
 The Vercel AI SDK 5 and 6 middleware holds a streamed turn from its first
-content part (text, reasoning, tool input or a file) until its verdict, only in
+content part (any part but `stream-start`, response metadata and raw chunks)
+until its verdict, only in
 Block mode, and only when a rule applies to `llm_output`; otherwise the turn
 passes through as it arrives. So a block or a reply never leaves a text,
 reasoning or tool-input block started without its end. A custom outcome without `hooks` applies to

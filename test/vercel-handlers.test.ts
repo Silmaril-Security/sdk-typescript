@@ -483,6 +483,11 @@ describe("streamed output held for a rule that applies to it", () => {
     }
     expect([...opened.values()].every((count) => count === 0)).toBe(true);
     expect(seen.some((part) => part.type === "tool-call")).toBe(false);
+    if (action === "replies") {
+      expect(texts(seen)).toEqual(["Not here."]);
+    } else {
+      expect(seen.at(-1)?.type).toBe("error");
+    }
   });
 
   it("finishes a streamText call whose output the rule blocks, without its text", async () => {

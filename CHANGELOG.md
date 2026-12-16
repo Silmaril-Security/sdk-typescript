@@ -40,7 +40,8 @@
 - The Vercel AI SDK middleware now aborts a model call started beside an input
   check when that check blocks, replies, or fails. On Node.js without
   `AbortSignal.any`, it stops following the caller's signal once the call ends. The AI SDK 5 and 6 middleware
-  holds streamed text for its verdict when a rule applies to `llm_output`.
+  holds a streamed turn from its first content part for its verdict when a rule
+  applies to `llm_output`.
 - A verdict remembered for a conversation is keyed by the custom outcomes it
   was reached under.
 - Export `VercelV4CallOptions`, `VercelV4GenerateResult` and

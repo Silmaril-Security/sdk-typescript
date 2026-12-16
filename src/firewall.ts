@@ -249,7 +249,7 @@ function refusesOutcomes(error: unknown): error is SilmarilApiError {
   if (Array.isArray(detail)) {
     return detail.some((entry) => isRecord(entry) && Array.isArray(entry.loc) && entry.loc.includes("outcomes"));
   }
-  const reason = typeof detail === "string" ? detail : message;
+  const reason = detail === undefined || detail === null ? message : detail;
   return typeof reason === "string" && OUTCOME_REFUSAL.test(reason);
 }
 

@@ -82,13 +82,13 @@ const MAX_HELD_OUTPUT_BYTES = 32 * 1_048_576;
 const HELD_PART_OVERHEAD_BYTES = 64;
 const CIRCULAR_PART_BYTES = 1024;
 
+const TURN_FRAME_PARTS: ReadonlySet<string | undefined> = new Set(["stream-start", "response-metadata", "raw", "finish", "error"]);
+
 /**
  * The bytes a held stream part is counted as: its JSON, binary data by length,
  * and a fixed overhead. A part with a circular reference, which JSON cannot
  * hold, is counted at a fixed size so it still reaches the caller.
  */
-const TURN_FRAME_PARTS: ReadonlySet<string | undefined> = new Set(["stream-start", "response-metadata", "raw", "finish", "error"]);
-
 function heldPartSize(part: unknown): number {
   let binary = 0;
   let serialized: string | undefined;

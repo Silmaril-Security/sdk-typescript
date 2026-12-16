@@ -390,6 +390,23 @@ describe("a deployment that did not evaluate custom outcomes", () => {
     expect(error).toBeInstanceOf(OutcomesCompatibilityError);
   });
 
+  it.each([
+    ["{\"detail\": \"Outcomes exceed 16 rules\", \"message\": 42}", true],
+    ["{\"detail\": null, \"message\": \"Outcomes are not accepted\"}", true],
+    ["{\"message\": \"outcomes are not accepted\"}", true],
+    ["{\"detail\": {\"reason\": \"x\"}, \"message\": \"outcomes are not accepted\"}", false],
+    ["{\"detail\": 5, \"message\": \"outcomes are not accepted\"}", false],
+    ["{\"detail\": \"\", \"message\": \"outcomes are not accepted\"}", false],
+    ["{\"message\": [{\"loc\": [\"body\", \"outcomes\"]}]}", false],
+    ["{\"detail\": \"primary_outcome threshold misconfigured\", \"message\": \"outcomes\"}", false],
+  ])("reads the 422 body %s as a refusal of the outcomes: %s", async (body, refused) => {
+    runtime({ status: 422, body: JSON.parse(body) as Record<string, unknown> });
+
+    const error = await firewall({ outcomes: { scraping: SCRAPING } }).classify("event").catch((caught: unknown) => caught);
+
+    expect(error instanceof OutcomesCompatibilityError).toBe(refused);
+  });
+
   it("reads a 422 whose message names outcomes as a refusal of the outcomes", async () => {
     runtime({ status: 422, body: { message: "Custom outcomes are not accepted here" } });
 
