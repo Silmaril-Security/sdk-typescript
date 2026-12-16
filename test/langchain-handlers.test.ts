@@ -368,7 +368,7 @@ describe("outcome handlers behind a protected LangChain runnable", () => {
     const held = new Promise<void>((resolve) => { release = resolve; });
     vi.stubGlobal("fetch", vi.fn(async (url: unknown, init: RequestInit) => {
       const body = JSON.parse(init.body as string) as { hook: string };
-      const inner = String(url).startsWith("https://inner.invalid");
+      const inner = new URL(String(url)).hostname === "inner.invalid";
       if (inner && body.hook === HookLabel.USER_INPUT) await held;
       return new Response(JSON.stringify((!inner && body.hook === HookLabel.LLM_OUTPUT ? triggered("code_generation") : CLEAN).body));
     }));
