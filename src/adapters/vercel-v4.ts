@@ -395,14 +395,20 @@ export function createMiddlewareV4(
   };
 
   const guarded = async <T>(
-    params: V4CallOptions,
+    { prompt, abortSignal }: V4CallOptions,
     run: () => PromiseLike<T>,
     discard?: (result: T) => void,
   ): Promise<T> => {
-    if (!scanInput) return run();
-    if (parallel) return alongside(scanPrompt(params.prompt, params.abortSignal), run, discard);
-    await scanPrompt(params.prompt, params.abortSignal);
-    return run();
+    const start = (): PromiseLike<T> => {
+      abortSignal?.throwIfAborted();
+      return run();
+    };
+    if (scanInput) {
+      abortSignal?.throwIfAborted();
+      if (parallel) return alongside(scanPrompt(prompt, abortSignal), start, discard);
+      await scanPrompt(prompt, abortSignal);
+    }
+    return start();
   };
 
   return {
@@ -413,7 +419,9 @@ export function createMiddlewareV4(
       doGenerate,
     }: WrapGenerateArgs<TResult>): Promise<TResult> {
       const result = await guarded(params, doGenerate);
+      params.abortSignal?.throwIfAborted();
       await scanGenerateResult(result, params.abortSignal);
+      params.abortSignal?.throwIfAborted();
       return result;
     },
 
@@ -425,6 +433,10 @@ export function createMiddlewareV4(
         void started.stream.cancel().catch(() => undefined);
       });
 
+      if (params.abortSignal?.aborted) {
+        void result.stream.cancel().catch(() => undefined);
+        params.abortSignal.throwIfAborted();
+      }
       if (!scanOutput && !scanToolCalls) return result;
 
       const textStreams = new Map<string, StreamSegment>();

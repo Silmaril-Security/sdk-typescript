@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.10
+
+- Honor cancellation before starting a Vercel AI SDK 7 provider and when it returns.
+- Let a retry of a failed npm publish job recognize the original qualified tarball.
+
 ## 1.0.9
 
 - Honor caller cancellation during foreground Vercel AI SDK 5 and 6 middleware classification.
