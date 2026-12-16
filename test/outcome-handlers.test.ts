@@ -1003,3 +1003,44 @@ describe("custom outcomes through the framework adapters", () => {
     expect(await verdictKey(message, "thread", "block", Promise.reject(new Error("no hashing")))).toBeUndefined();
   });
 });
+
+describe("review follow-ups from 2026-12-10", () => {
+  it.each([{ scraping: 0.9 }, "scraping", [1]])(
+    "reads a malformed outcomes field %j as unevaluated outcomes when outcomes were sent, and ignores it otherwise",
+    async (outcomes) => {
+      runtime({ body: decisions(blocked({ outcome: "secret_exposure", outcomes })) });
+
+      const sent = await firewall({ outcomes: { scraping: SCRAPING } }).classify("event").catch((caught: unknown) => caught);
+      const plain = await firewall().classify("event");
+
+      expect(sent).toBeInstanceOf(OutcomesCompatibilityError);
+      expect(plain.action).toBe("block");
+      expect(plain.outcomes).toBeUndefined();
+    },
+  );
+
+  it("refuses ctx.respond() with nothing on every surface", async () => {
+    runtime(triggered("scraping"));
+    const respondsWithNothing = { scraping: { prompt: SCRAPING, handler: (ctx: { respond: (content: unknown) => unknown }) => ctx.respond(undefined) } };
+
+    const protectedCall = await firewall({ outcomes: respondsWithNothing as never })
+      .protect(async () => "answer", { text: "event", hook: HookLabel.USER_INPUT })
+      .catch((caught: unknown) => caught);
+    const handler = await createLangChainHandler(firewall(), { outcomes: respondsWithNothing as never });
+    const callback = await handler
+      .handleChatModelStart!({} as never, [[new HumanMessage("event")]], "00000000-0000-4000-8000-000000000001")
+      .catch((caught: unknown) => caught);
+
+    expect(protectedCall).toBeInstanceOf(FirewallMiddlewareError);
+    expect(callback).toBeInstanceOf(FirewallMiddlewareError);
+  });
+
+  it("treats outcomes: null like no outcomes", async () => {
+    const calls = runtime(CLEAN);
+
+    const fw = firewall({ outcomes: null as never });
+    await fw.classify("event", { outcomes: null as never });
+
+    expect(calls[0]!.body).not.toHaveProperty("outcomes");
+  });
+});

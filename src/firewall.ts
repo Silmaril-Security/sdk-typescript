@@ -182,12 +182,15 @@ function surfaced<K extends string, V extends string = string>(
   return typeof value === "string" ? ({ [key]: value } as { readonly [P in K]: V }) : {};
 }
 
-function outcomesFromDecision(value: unknown): { readonly outcomes?: readonly string[] } {
+function outcomesFromDecision(value: unknown, outcomesSent: boolean): { readonly outcomes?: readonly string[] } {
   if (value === undefined || value === null) {
     return {};
   }
   if (!Array.isArray(value) || !value.every((outcome) => typeof outcome === "string")) {
-    throw new Error("Firewall: response result outcomes must be an array of strings or null");
+    if (outcomesSent) {
+      throw new OutcomesCompatibilityError("the response's outcomes field is not an array of strings or null");
+    }
+    return {};
   }
   return { outcomes: Object.freeze([...value]) as readonly string[] };
 }
@@ -210,7 +213,7 @@ function blockResultFromDecision(
     ...surfaced<"confidence", Confidence>("confidence", decision.confidence),
     ...surfaced<"severity", Severity>("severity", decision.severity),
     ...surfaced("outcome", decision.outcome),
-    ...outcomesFromDecision(decision.outcomes),
+    ...outcomesFromDecision(decision.outcomes, outcomesSent),
     ...(decision.governance === undefined || decision.governance === null
       ? {}
       : { governance: governanceDecisionFromResponse(decision.governance) }),

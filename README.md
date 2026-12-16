@@ -407,7 +407,8 @@ declared them. A handler chooses one of three things:
   The Vercel AI SDK middleware also sends a string returned directly as reply
   text and throws `FirewallMiddlewareError` for any other value it did not
   build. The LangChain.js and Deep Agents adapters take a returned value as
-  `ctx.respond()` would.
+  `ctx.respond()` would. `ctx.respond()` with nothing throws
+  `FirewallMiddlewareError`; return nothing to keep the block.
 - Throwing, or calling `ctx.block()`, ends the call with that error. A handler's
   error reaches the caller unchanged and is never caught by `failOpen`.
   Returning nothing without calling `next()` leaves the block standing, so a
@@ -1045,7 +1046,8 @@ The `Firewall` client remembers each allowed user message by thread ID and
 message ID, so later model calls in that conversation do not classify the same
 message again, even across separate invocations of a protected runnable. Only
 a completed classification is remembered, so a check that fails or is dropped
-runs again on the next model call. A message without an ID is classified on
+runs again on the next model call. A block that a handler lets continue is not
+remembered either, so its handlers run again on the next model call. A message without an ID is classified on
 every model call.
 In Shadow and Warn every check runs in the background and nothing is joined,
 unless `failOpen: false` requires each classification to succeed. The LangChain run ID is sent as

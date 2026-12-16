@@ -124,7 +124,13 @@ export function isOutcomesCompatibilityError(error: unknown): error is OutcomesC
   return hasBrand(error, OUTCOMES_COMPATIBILITY_ERROR_BRAND);
 }
 
-/** An outcome handler misused `next`: called it twice, or with overrides this version does not support. */
+/**
+ * An outcome handler misused its context: it called `next` twice, after it
+ * returned, or with overrides this version does not support; called
+ * `respond` with nothing; returned a value the Vercel AI SDK middleware cannot
+ * use as a reply; or returned a LangGraph `Command` anywhere but a Deep Agents
+ * model turn.
+ */
 export class FirewallMiddlewareError extends Error {
   constructor(message: string) {
     super(`Firewall: ${message}`);

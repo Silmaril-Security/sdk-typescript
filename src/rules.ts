@@ -20,7 +20,7 @@ export type Rules = ReadonlyMap<string, Rule>;
 
 /** A copy of outcome rules that later changes to the caller's objects cannot reach. */
 export function snapshotOutcomes<TResult>(outcomes: Outcomes<TResult> | undefined): Outcomes<TResult> | undefined {
-  if (outcomes === undefined) return undefined;
+  if (outcomes === undefined || outcomes === null) return undefined;
   return Object.freeze(Object.fromEntries(Object.entries(outcomes).map(([slug, rule]) => [
     slug,
     typeof rule !== "object" || rule === null || Array.isArray(rule) ? rule : Object.freeze({
@@ -32,7 +32,9 @@ export function snapshotOutcomes<TResult>(outcomes: Outcomes<TResult> | undefine
 
 /** Options whose outcome rules are a snapshot. */
 export function withOutcomeSnapshot<TOptions extends { readonly outcomes?: Outcomes<any> }>(options: TOptions): TOptions {
-  return options.outcomes === undefined ? options : { ...options, outcomes: snapshotOutcomes(options.outcomes) };
+  return options.outcomes === undefined || options.outcomes === null
+    ? { ...options, outcomes: undefined }
+    : { ...options, outcomes: snapshotOutcomes(options.outcomes) };
 }
 
 /** Merge outcome layers in order: a later layer adds rules and replaces a slug it repeats, in place. */
@@ -152,6 +154,15 @@ export function dispatchOrder(rules: Rules, result: BlockResult): readonly strin
  * dispatch order and the last `next()` is `proceed`. A handler that returns
  * nothing without calling `next()` leaves the block standing.
  */
+function replying<TResult>(respond: (content: unknown) => TResult): (content: unknown) => TResult {
+  return (content) => {
+    if (content === undefined) {
+      throw new FirewallMiddlewareError("ctx.respond() needs a reply; return nothing to keep the block");
+    }
+    return respond(content);
+  };
+}
+
 export async function runHandlers<TResult>(
   rules: Rules,
   event: Omit<OutcomeContext<TResult>, "outcome">,
@@ -188,7 +199,7 @@ export async function runHandlers<TResult>(
     const handler: OutcomeHandler<TResult> = rules.get(outcome)?.handler ?? ((ctx) => ctx.block());
     let returned: TResult | void;
     try {
-      returned = await handler({ ...event, outcome }, next);
+      returned = await handler({ ...event, outcome, respond: replying(event.respond) }, next);
     } catch (error) {
       continued?.catch(() => undefined);
       throw error;
