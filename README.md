@@ -35,10 +35,10 @@ This SDK is distributed as an npm package.
 npm install @silmaril-security/sdk
 ```
 
-After version 1.1.0 is published to npm, pin it for reproducible installs:
+After version 1.1.1 is published to npm, pin it for reproducible installs:
 
 ```sh
-npm install @silmaril-security/sdk@1.1.0
+npm install @silmaril-security/sdk@1.1.1
 ```
 
 Requires Node 20 or later.

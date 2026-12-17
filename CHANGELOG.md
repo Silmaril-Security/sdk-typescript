@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.1
+
+- Release the upstream stream reader after completion, failure or cancellation on early Node 20.
+- Retry the exact npm integrity lookup after a publish error so an accepted upload can proceed to tagging.
+
 ## 1.1.0
 
 - Add custom outcomes (Classify contract 2.1.0). Rules are set with `outcomes`
