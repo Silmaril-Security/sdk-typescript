@@ -15,7 +15,6 @@ const cases = [];
 for (const item of scenario.cases) {
   const requestId = `${runId}-${item.id}`;
   const summary = `${item.id}.summary.txt`;
-  // In Block mode protect() returns only for a benign, policy-allowed input or after a handler continues.
   let blocked = false;
   handled = []; observed = undefined;
   try {
