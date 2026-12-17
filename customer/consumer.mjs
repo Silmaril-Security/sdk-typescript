@@ -36,6 +36,6 @@ for (const item of scenario.cases) {
   if (blocked) [blocked, handled] = applyRules(result);
   const summary = `${item.id}.summary.txt`;
   if (!blocked) writeFileSync(summary, 'Search performance improved; settings fixed.\n');
-  cases.push({id: item.id, request_id: requestId, action: result.action, blocked, wrote_summary: existsSync(summary), outcomes: reported(result), handled});
+  cases.push({id: item.id, request_id: requestId, action: result.action, blocked, wrote_summary: existsSync(summary), outcomes: reported(result), triggered: result.action !== 'allow' && triggered(result).length ? triggered(result) : null, handled});
 }
 writeFileSync(process.env.CUSTOMER_RESULT, JSON.stringify({run_id: runId, cases}));
