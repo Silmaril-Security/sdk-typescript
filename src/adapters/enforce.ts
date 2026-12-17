@@ -115,6 +115,7 @@ export function createEnforcer(firewall: Firewall, options: MiddlewareOptions, p
       built.add(proceeded);
       return proceeded;
     });
+    if (plan.cancellable) signal?.throwIfAborted();
     if (built.has(returned)) return returned;
     if (typeof returned !== "string") {
       throw new FirewallMiddlewareError(

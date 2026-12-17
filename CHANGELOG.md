@@ -46,9 +46,10 @@
   `AbortSignal.any`, it stops following the caller's signal once the call ends. The AI SDK 5 and 6 middleware
   holds a streamed turn, raw chunks included, from its first content part for
   its verdict in Block mode when a rule applies to `llm_output`.
-- When the caller aborts as a verdict arrives, the AI SDK 7 middleware, like
-  the AI SDK 5 and 6 middleware, runs no handler: the call rejects, or a
-  streamed answer errors, with the caller's reason.
+- When the caller aborts as a verdict arrives or while a handler decides, the
+  Vercel AI SDK middleware returns no reply and runs no further handler: the
+  call rejects, or a streamed answer errors, with the caller's reason. The
+  AI SDK 7 middleware now does this as the AI SDK 5 and 6 middleware does.
 - The LangChain.js handler classifies a tool's output by its content. It sent
   a `ToolMessage` as `"[object ToolMessage]"` before, so tool output can now
   get `tool_response` verdicts it did not get before.

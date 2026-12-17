@@ -787,6 +787,30 @@ describe("outcome handlers in the AI SDK 7 middleware", () => {
     expect(doGenerate).not.toHaveBeenCalled();
   });
 
+  it.each<[string, (outcomes: Outcomes<any>) => { wrapGenerate: (args: never) => Promise<unknown> }]>([
+    ["AI SDK 5 and 6", (outcomes) => createMiddleware(firewall({ outcomes }))],
+    ["AI SDK 7", (outcomes) => createMiddlewareV4(firewall({ outcomes }))],
+  ])("rejects with the caller's reason when the caller aborts while an input handler decides (%s)", async (_name, create) => {
+    const controller = new AbortController();
+    const reason = new DOMException("Canceled by the caller", "AbortError");
+    runtime(triggered("scraping"));
+    const guard = create({
+      scraping: {
+        prompt: "Bulk harvesting.",
+        handler: async (ctx: OutcomeContext<any>) => {
+          controller.abort(reason);
+          await Promise.resolve();
+          return ctx.respond("Ask sales for a data export.");
+        },
+      },
+    });
+    const doGenerate = vi.fn(async () => ({ content: [{ type: "text", text: "model answer" }] }));
+
+    await expect(guard.wrapGenerate({ params: { prompt: PROMPT, abortSignal: controller.signal }, doGenerate } as never))
+      .rejects.toBe(reason);
+    expect(doGenerate).not.toHaveBeenCalled();
+  });
+
   it("rejects with the caller's reason and runs no handler when the caller aborts as the input verdict arrives", async () => {
     const controller = new AbortController();
     const reason = new DOMException("Canceled by the caller", "AbortError");
