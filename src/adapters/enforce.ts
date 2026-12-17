@@ -222,7 +222,7 @@ export function repliedTurn(text: string): (part: unknown) => unknown[] {
       replied = true;
       return [{ ...part, ...(part.textDelta === undefined ? { delta: text } : { textDelta: text }) }];
     }
-    if (part?.type?.startsWith("tool-")) return [];
+    if (part?.type?.startsWith("tool-") || part?.type === "raw") return [];
     return part?.type === "finish" ? [{ ...part, finishReason: stopped(part.finishReason) }] : [chunk];
   };
 }

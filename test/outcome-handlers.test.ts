@@ -12,6 +12,7 @@ import {
   isOutcomesCompatibilityError,
   type OutcomeContext,
   type OutcomeHandler,
+  type Outcomes,
 } from "../src/index.js";
 import { createDeepAgentsMiddleware } from "../src/adapters/deepagents.js";
 import { createLangChainHandler } from "../src/adapters/langchain.js";
@@ -378,7 +379,6 @@ describe("a deployment that did not evaluate custom outcomes", () => {
     'outcome slug "x" is already defined by the tenant\'s default outcomes',
     'outcome slug "x" collides with the tenant\'s active legacy outcomes',
     "default and request outcomes together exceed 16 rules",
-    "Outcomes exceed 16 rules",
     "custom outcomes need an authenticated organization or API key",
     "outcome options take 1100 tokens; at most 1024 are allowed",
     'Failed to deserialize the JSON body into the target type: outcomes: outcomes contains "x" more than once at line 1 column 40',
@@ -392,8 +392,8 @@ describe("a deployment that did not evaluate custom outcomes", () => {
 
   it.each([
     ["{\"detail\": \"Outcomes exceed 16 rules\", \"message\": 42}", true],
-    ["{\"detail\": null, \"message\": \"Outcomes are not accepted\"}", true],
-    ["{\"message\": \"outcomes are not accepted\"}", true],
+    ["{\"detail\": null, \"message\": \"Outcomes are not accepted\"}", false],
+    ["{\"message\": \"outcomes are not accepted\"}", false],
     ["{\"detail\": {\"reason\": \"x\"}, \"message\": \"outcomes are not accepted\"}", false],
     ["{\"detail\": 5, \"message\": \"outcomes are not accepted\"}", false],
     ["{\"detail\": \"\", \"message\": \"outcomes are not accepted\"}", false],
@@ -405,14 +405,6 @@ describe("a deployment that did not evaluate custom outcomes", () => {
     const error = await firewall({ outcomes: { scraping: SCRAPING } }).classify("event").catch((caught: unknown) => caught);
 
     expect(error instanceof OutcomesCompatibilityError).toBe(refused);
-  });
-
-  it("reads a 422 whose message names outcomes as a refusal of the outcomes", async () => {
-    runtime({ status: 422, body: { message: "Custom outcomes are not accepted here" } });
-
-    const error = await firewall({ outcomes: { scraping: SCRAPING } }).classify("event").catch((caught: unknown) => caught);
-
-    expect(error).toBeInstanceOf(OutcomesCompatibilityError);
   });
 
   it.each([
@@ -511,48 +503,64 @@ describe("outcome handlers in protect()", () => {
     expect(seen).toEqual(["prompt_attack", "abuse", "secret_exposure", "scraping", "tagging"]);
   });
 
-  it.each([
-    ["replies without next()", (ctx: OutcomeContext<string>) => ctx.respond("reply")],
-    ["catches the block around next()", async (_ctx: OutcomeContext<string>, next: () => Promise<string>) => {
-      try {
-        return await next();
-      } catch {
-        return "caught";
-      }
-    }],
-  ])("blocks on a triggered outcome no rule declares before a handler that %s runs", async (_name, handler) => {
-    runtime(triggered("scraping", "prompt_attack", "secret_exposure"));
-    const ran = vi.fn(handler);
-    const fw = firewall({ outcomes: { scraping: { prompt: SCRAPING, handler: ran }, prompt_attack: { handler: ran } } });
-
-    await expect(fw.protect(async () => "answer", INPUT)).rejects.toMatchObject({
-      name: "FirewallBlockedException",
-      result: { outcomes: ["scraping", "prompt_attack", "secret_exposure"] },
-    });
-    expect(ran).not.toHaveBeenCalled();
-  });
-
-  it.each([
-    ["replies without next()", (ctx: OutcomeContext<string>) => ctx.respond("reply")],
-    ["catches the block around next()", async (_ctx: OutcomeContext<string>, next: () => Promise<string>) => {
+  it.each<[string, OutcomeHandler<string>, string]>([
+    ["replies without next()", (ctx) => ctx.respond("reply") as string, "reply"],
+    ["catches the block around next()", async (_ctx, next) => {
       try {
         return await next();
       } catch {
         return "fallback";
       }
-    }],
-  ])("blocks on a declared outcome without a handler before a handler that %s runs", async (_name, handler) => {
-    runtime(triggered("secret_exposure", "refund_fraud"));
-    const ran = vi.fn(handler);
-    const fw = firewall({
-      outcomes: { refund_fraud: "Fabricated refund claims.", secret_exposure: { handler: ran } },
-    });
+    }, "fallback"],
+  ])("runs a built-in outcome's handler that %s before a custom outcome declared without a handler", async (_name, handler, expected) => {
+    const declarations: readonly Outcomes<string>[string][] = [
+      "Fabricated refund claims.",
+      { prompt: "Fabricated refund claims.", handler: (ctx) => ctx.block() },
+    ];
+    for (const refundFraud of declarations) {
+      runtime(triggered("secret_exposure", "refund_fraud"));
+      const ran = vi.fn(handler);
+      const fw = firewall({ outcomes: { refund_fraud: refundFraud, secret_exposure: { handler: ran } } });
 
-    await expect(fw.protect(async () => "answer", INPUT)).rejects.toMatchObject({
-      name: "FirewallBlockedException",
-      result: { outcomes: ["secret_exposure", "refund_fraud"] },
+      await expect(fw.protect(async () => "answer", INPUT)).resolves.toBe(expected);
+      expect(ran).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("runs a built-in outcome's handler, which may throw or log and continue, before a plain custom rule blocks", async () => {
+    class SecurityPolicyError extends Error {}
+    const logged = vi.fn();
+
+    runtime(triggered("secret_exposure", "refund_fraud"));
+    const throwing = firewall({
+      outcomes: {
+        refund_fraud: "Fabricated refund claims.",
+        secret_exposure: { handler: () => { throw new SecurityPolicyError("secrets"); } },
+      },
     });
-    expect(ran).not.toHaveBeenCalled();
+    await expect(throwing.protect(async () => "answer", INPUT)).rejects.toBeInstanceOf(SecurityPolicyError);
+
+    runtime(triggered("code_generation", "refund_fraud"));
+    const logging = firewall({
+      outcomes: {
+        refund_fraud: "Fabricated refund claims.",
+        code_generation: { handler: (ctx, next) => { logged(ctx.outcome); return next(); } },
+      },
+    });
+    await expect(logging.protect(async () => "answer", INPUT)).rejects.toBeInstanceOf(FirewallBlockedException);
+    expect(logged).toHaveBeenCalledWith("code_generation");
+  });
+
+  it("runs custom outcomes in declaration order, each without a handler blocking at its place", async () => {
+    const replying = { prompt: "Copies model outputs.", handler: (ctx: OutcomeContext<string>) => ctx.respond("reply") as string };
+
+    runtime(triggered("refund_fraud", "model_distillation"));
+    const replyFirst = firewall({ outcomes: { model_distillation: replying, refund_fraud: "Fabricated refund claims." } });
+    await expect(replyFirst.protect(async () => "answer", INPUT)).resolves.toBe("reply");
+
+    runtime(triggered("refund_fraud", "model_distillation"));
+    const blockFirst = firewall({ outcomes: { refund_fraud: "Fabricated refund claims.", model_distillation: replying } });
+    await expect(blockFirst.protect(async () => "answer", INPUT)).rejects.toBeInstanceOf(FirewallBlockedException);
   });
 
   it("runs a custom outcome named constructor like any other", async () => {
@@ -1041,9 +1049,18 @@ describe("review follow-ups from 2026-12-10", () => {
 
       expect(sent).toBeInstanceOf(OutcomesCompatibilityError);
       expect(plain.action).toBe("block");
+      expect(plain.outcome).toBeUndefined();
       expect(plain.outcomes).toBeUndefined();
     },
   );
+
+  it("blocks when a malformed outcomes field is ignored, though the primary outcome's handler would continue", async () => {
+    runtime({ body: decisions(blocked({ outcome: "prompt_attack", outcomes: { prompt_attack: 1, tenant_default: 1 } })) });
+    const fw = firewall({ outcomes: { prompt_attack: { handler: (_ctx, next) => next() } } });
+
+    await expect(fw.protect(async () => "answer", { text: "event", hook: HookLabel.USER_INPUT }))
+      .rejects.toBeInstanceOf(FirewallBlockedException);
+  });
 
   it("refuses ctx.respond() with nothing on every surface", async () => {
     runtime(triggered("scraping"));

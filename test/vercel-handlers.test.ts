@@ -486,8 +486,37 @@ describe("streamed output held for a rule that applies to it", () => {
     if (action === "replies") {
       expect(texts(seen)).toEqual(["Not here."]);
     } else {
-      expect(seen.at(-1)?.type).toBe("error");
+      expect(seen.map((part) => part.type)).toEqual(["stream-start", "finish", "error"]);
     }
+  });
+
+  it.each(["blocks", "replies"])("holds the provider's raw chunks with the content and drops them when the rule %s", async (action) => {
+    const raw = new MockLanguageModelV3({
+      doStream: async () => ({
+        stream: simulateReadableStream({
+          chunks: [
+            { type: "stream-start", warnings: [] },
+            { type: "raw", rawValue: { delta: "SECRET-1" } },
+            { type: "text-start", id: "t1" },
+            { type: "text-delta", id: "t1", delta: "SECRET-1" },
+            { type: "raw", rawValue: { delta: "SECRET-2" } },
+            { type: "text-delta", id: "t1", delta: "SECRET-2" },
+            { type: "text-end", id: "t1" },
+            { type: "finish", finishReason: STOP, usage: USAGE },
+          ] as LanguageModelV3StreamPart[],
+        }),
+      }),
+    });
+    const outcomes = action === "replies"
+      ? rule({ prompt: CODE, hooks: [HookLabel.LLM_OUTPUT], handler: (ctx) => ctx.respond("Not here.") })
+      : rule();
+
+    const seen = await parts(raw, outcomes, [CLEAN, triggered("code_generation")]);
+
+    expect(JSON.stringify(seen.filter((part) => part.type !== "error"))).not.toContain("SECRET");
+    expect(seen.map((part) => part.type)).toEqual(action === "replies"
+      ? ["stream-start", "text-start", "text-delta", "text-end", "finish"]
+      : ["stream-start", "finish", "error"]);
   });
 
   it("finishes a streamText call whose output the rule blocks, without its text", async () => {

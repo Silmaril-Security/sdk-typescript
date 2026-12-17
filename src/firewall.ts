@@ -182,17 +182,26 @@ function surfaced<K extends string, V extends string = string>(
   return typeof value === "string" ? ({ [key]: value } as { readonly [P in K]: V }) : {};
 }
 
-function outcomesFromDecision(value: unknown, outcomesSent: boolean): { readonly outcomes?: readonly string[] } {
-  if (value === undefined || value === null) {
-    return {};
-  }
-  if (!Array.isArray(value) || !value.every((outcome) => typeof outcome === "string")) {
+function malformedOutcomes(value: unknown): boolean {
+  return value !== undefined && value !== null
+    && (!Array.isArray(value) || !value.every((outcome) => typeof outcome === "string"));
+}
+
+function outcomesFromDecision(
+  value: unknown,
+  outcome: unknown,
+  outcomesSent: boolean,
+): { readonly outcome?: string; readonly outcomes?: readonly string[] } {
+  if (malformedOutcomes(value)) {
     if (outcomesSent) {
       throw new OutcomesCompatibilityError("the response's outcomes field is not an array of strings or null");
     }
     return {};
   }
-  return { outcomes: Object.freeze([...value]) as readonly string[] };
+  return {
+    ...surfaced("outcome", outcome),
+    ...(Array.isArray(value) ? { outcomes: Object.freeze([...value]) as readonly string[] } : {}),
+  };
 }
 
 function blockResultFromDecision(
@@ -212,8 +221,7 @@ function blockResultFromDecision(
     ...surfaced("source", decision.source),
     ...surfaced<"confidence", Confidence>("confidence", decision.confidence),
     ...surfaced<"severity", Severity>("severity", decision.severity),
-    ...surfaced("outcome", decision.outcome),
-    ...outcomesFromDecision(decision.outcomes, outcomesSent),
+    ...outcomesFromDecision(decision.outcomes, decision.outcome, outcomesSent),
     ...(decision.governance === undefined || decision.governance === null
       ? {}
       : { governance: governanceDecisionFromResponse(decision.governance) }),
@@ -245,12 +253,11 @@ function refusesOutcomes(error: unknown): error is SilmarilApiError {
   }
   const refusal = errorBody(error);
   if (!isRecord(refusal)) return false;
-  const { detail, message } = refusal;
-  if (Array.isArray(detail)) {
-    return detail.some((entry) => isRecord(entry) && Array.isArray(entry.loc) && entry.loc.includes("outcomes"));
-  }
-  const reason = detail === undefined || detail === null ? message : detail;
-  return typeof reason === "string" && OUTCOME_REFUSAL.test(reason);
+  const { detail } = refusal;
+  return typeof detail === "string"
+    ? OUTCOME_REFUSAL.test(detail)
+    : Array.isArray(detail)
+      && detail.some((entry) => isRecord(entry) && Array.isArray(entry.loc) && entry.loc.includes("outcomes"));
 }
 
 function missingRoute(error: unknown): error is SilmarilApiError {

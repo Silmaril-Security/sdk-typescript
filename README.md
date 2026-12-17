@@ -357,7 +357,7 @@ const fw = new Firewall({
       hooks: [HookLabel.TOOL_CALL],
       handler: async (ctx, next) => {
         const approved = await reviewers.ask({ tool: ctx.toolName, input: ctx.toolInput });
-        return approved ? next() : ctx.respond!({ ok: false, error: "Export denied by reviewer." });
+        return approved ? next() : ctx.respond({ ok: false, error: "Export denied by reviewer." });
       },
     },
     secret_exposure: {
@@ -390,11 +390,13 @@ const fw = new Firewall({
 ### Handlers
 
 The triggered outcomes are those in `result.outcomes` and `result.outcome`. In
-Block mode an outcome without a handler, declared or not, blocks before any
-handler runs: a custom outcome whose rule has no handler, or a built-in outcome
-without a rule. Otherwise each triggered outcome's handler
-runs: rules without a prompt first, then custom outcomes, each in the order you
-declared them. A handler chooses one of three things:
+Block mode a triggered outcome no rule declares, such as a built-in outcome
+without a rule, blocks before any handler runs. Otherwise each triggered
+outcome's handler runs: rules without a prompt, which handle built-in outcomes,
+first, then custom outcomes, each in the order you declared them. A rule
+without a handler runs `(ctx) => ctx.block()` at its place, so an earlier
+handler can reply first or catch that block around `next()`. A handler chooses
+one of three things:
 
 - `return next()` continues to the next triggered outcome and finally to the
   protected call. A handler that awaits `next()` and returns nothing also
@@ -414,9 +416,11 @@ declared them. A handler chooses one of three things:
   Returning nothing without calling `next()` leaves the block standing, so a
   handler that only logs or audits still blocks.
 
-Once the verdict has arrived, a failure of the protected call reaches the
-handlers through `next()`, which rejects with it, so a handler can catch it. A
-handler that does not call `next()` is not affected by it.
+In `protect()` and the Vercel AI SDK middleware, once the verdict has arrived,
+a failure of the protected call reaches the handlers through `next()`, which
+rejects with it, so a handler can catch it. A handler that does not call
+`next()` is not affected by it. In the LangChain.js and Deep Agents adapters,
+`next()` resolves before the step runs, so a handler does not see its failure.
 
 A LangChain.js `withFallbacks()` chain catches every error, including a
 Firewall block or reply, and tries the next runnable. Each attempt is checked
@@ -446,12 +450,17 @@ In the Vercel AI SDK middleware with `parallel: true`, a reply or an error from
 an input handler aborts the model call that was started beside the check.
 
 The Vercel AI SDK 5 and 6 middleware holds a streamed turn from its first
-content part (any part but `stream-start`, response metadata, raw chunks,
-`finish` and `error`) until its verdict, only in
-Block mode, and only when a rule applies to `llm_output`; otherwise the turn
-passes through as it arrives. So a block or a reply never leaves a text,
-reasoning or tool-input block started without its end. A custom outcome without `hooks` applies to
-`llm_output` too, so with one configured every streamed answer is held. Held
+content part (any part but `stream-start`, response metadata, `finish` and
+`error`) until the model's stream ends and the turn's text has a verdict, only
+in Block mode, and only when a rule applies to `llm_output`; otherwise the turn
+passes through as it arrives. Raw chunks are held with the content, and a block
+or a reply drops them. So a block or a reply never leaves a text, reasoning or
+tool-input block started without its end. A turn with tool calls and no text
+gets no verdict and is released when the model's stream ends. A custom outcome
+without `hooks` applies to `llm_output` too, so with one configured every
+streamed answer is held. Since nothing reaches the caller while a turn is held,
+set the AI SDK's `timeout.chunkMs` above the time a whole turn can take,
+reasoning included, or leave it unset. Held
 stream parts are limited to 32 MiB in total, counted by their JSON size. That
 middleware checks tool calls in `generateText` only; streamed tool calls are
 checked by the AI SDK 7 middleware.
@@ -461,9 +470,12 @@ checked by the AI SDK 7 middleware.
 When a call sends custom outcomes and the deployment answers without evaluating
 them, or refuses them as invalid, the SDK throws `OutcomesCompatibilityError`
 instead of treating the answer as a pass, including a version 1 response from
-`/v2/classify`. A refusal is a 422 whose `detail`, or `message` when it has
-no `detail`, names `outcome` or `outcomes` as a word in any case, or lists an
-error located in `outcomes`. When
+`/v2/classify`, and a response whose `outcomes` field is neither a list of
+strings nor null. A refusal is a 422 whose `detail` is a string that names
+`outcome` or `outcomes` as a word in any case, or a list with an error located
+in `outcomes`; any other error is reported as it is. A call that sent no
+custom outcomes ignores a malformed `outcomes` field and the response's
+`outcome` with it, so the block stands. When
 `/v2/classify` is missing, answering 404 or 405, or 403 with API Gateway's
 `Missing Authentication Token`, the error's `cause` is that response; the call
 is not sent to `/classify`, and the next call tries `/v2/classify` again. Any
@@ -673,7 +685,8 @@ identity and does not change enforcement behavior.
   deployment did not evaluate them or refused them. Fail-open adapters
   propagate it.
 - `FirewallMiddlewareError`: thrown when an outcome handler calls `next()` with
-  arguments, more than once, or after it returned; when the Vercel AI SDK
+  arguments, more than once, or after it returned; when it calls
+  `ctx.respond()` with nothing; when the Vercel AI SDK
   middleware gets a value from a handler that is neither a string nor a reply
   it built; and when a LangGraph `Command` is returned anywhere but a Deep
   Agents model turn, including as the answer to a protected tool's tool call.
@@ -1160,7 +1173,9 @@ because that update can change more than the message list.
 
 The `Firewall` client remembers each allowed user message by thread ID and
 message ID, so later model calls in that conversation do not classify it again.
-Only a completed classification is remembered. Shadow and
+Only a completed classification is remembered. A block that a handler lets
+continue is not remembered either, so its handlers run again on the next model
+call. Shadow and
 Warn classify in the background unless `failOpen` is `false`. LangGraph
 `messages` streams can show tokens from a model call whose response is later
 discarded.

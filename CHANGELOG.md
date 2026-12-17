@@ -8,12 +8,15 @@
 - Add outcome handlers. In Block mode `protect()` and the Vercel AI SDK,
   LangChain.js and Deep Agents adapters run each triggered outcome's
   `(ctx, next)` handler, which can continue, replace the result, or throw.
-  An outcome without a handler, declared or not, blocks before any handler
-  runs. Otherwise handlers run rules without a prompt, which handle the served
-  model's built-in outcomes, first, then custom outcomes, each as declared.
-  `ctx.respond(content)` builds an adapter's own reply, and an adapter sends
-  any other returned value through it. A handler that returns nothing without
-  calling `next()` leaves the block standing.
+  A triggered outcome no rule declares blocks before any handler runs.
+  Otherwise handlers run rules without a prompt, which handle the served
+  model's built-in outcomes, first, then custom outcomes, each as declared; a
+  rule without a handler blocks at its place. `ctx.respond(content)` builds an
+  adapter's own reply, and `ctx.respond()` with nothing throws
+  `FirewallMiddlewareError`. The LangChain.js and Deep Agents adapters send any
+  other returned value through `ctx.respond`, and the Vercel AI SDK middleware
+  a returned string. A handler that returns nothing without calling `next()`
+  leaves the block standing.
 - A slug is checked only for its shape. The deployment decides which slugs
   clash with its built-in outcomes.
 - A rule that names `hooks` applies only on calls with one of them. A call
@@ -24,9 +27,10 @@
   A call with custom outcomes never falls back to `/classify`: `/v2/classify`
   answering 404 or 405, or 403 with API Gateway's missing-route answer, throws
   it. Any other 403 stays a `SilmarilApiError`, so fail-open adapters fail open.
-  A refusal is a 422 whose `detail`, or `message` when it has no `detail`,
-  names `outcome` or `outcomes` as a word in any case, or lists an error
-  located in `outcomes`.
+  A refusal is a 422 whose `detail` names `outcome` or `outcomes` as a word in
+  any case, or lists an error located in `outcomes`. A response whose
+  `outcomes` field is malformed throws it when custom outcomes were sent;
+  otherwise the field and the response's `outcome` are ignored.
 - `flush()` can now reject: it rejects with the `OutcomesCompatibilityError` of
   a background check that failed while it waited and sent custom outcomes to a
   deployment that did not evaluate them. A later `flush()` does not.
@@ -40,8 +44,11 @@
 - The Vercel AI SDK middleware now aborts a model call started beside an input
   check when that check blocks, replies, or fails. On Node.js without
   `AbortSignal.any`, it stops following the caller's signal once the call ends. The AI SDK 5 and 6 middleware
-  holds a streamed turn from its first content part for its verdict when a rule
-  applies to `llm_output`.
+  holds a streamed turn, raw chunks included, from its first content part for
+  its verdict in Block mode when a rule applies to `llm_output`.
+- The LangChain.js handler classifies a tool's output by its content. It sent
+  a `ToolMessage` as `"[object ToolMessage]"` before, so tool output can now
+  get `tool_response` verdicts it did not get before.
 - A verdict remembered for a conversation is keyed by the custom outcomes it
   was reached under.
 - Export `VercelV4CallOptions`, `VercelV4GenerateResult` and

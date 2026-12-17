@@ -131,18 +131,18 @@ export function triggeredOutcomes(result: BlockResult): readonly string[] {
 }
 
 /**
- * The order handlers run in: a triggered outcome without a handler, declared or
- * not, first, where it blocks before any handler runs, then rules without a
- * prompt, which handle built-in outcomes, then custom outcomes, each as
- * declared. The verdict only selects which triggered.
+ * The order handlers run in: a triggered outcome no rule declares first, where
+ * it blocks before any handler runs, then rules without a prompt, which handle
+ * built-in outcomes, then custom outcomes, each as declared. A rule without a
+ * handler blocks at its place. The verdict only selects which triggered.
  */
 export function dispatchOrder(rules: Rules, result: BlockResult): readonly string[] {
   const triggered = new Set(triggeredOutcomes(result));
-  const handled = [...rules].filter(([slug, rule]) => triggered.has(slug) && rule.handler !== undefined);
+  const declared = [...rules].filter(([slug]) => triggered.has(slug));
   return [
-    ...[...triggered].filter((slug) => rules.get(slug)?.handler === undefined),
-    ...handled.filter(([, rule]) => rule.prompt === undefined).map(([slug]) => slug),
-    ...handled.filter(([, rule]) => rule.prompt !== undefined).map(([slug]) => slug),
+    ...[...triggered].filter((slug) => !rules.has(slug)),
+    ...declared.filter(([, rule]) => rule.prompt === undefined).map(([slug]) => slug),
+    ...declared.filter(([, rule]) => rule.prompt !== undefined).map(([slug]) => slug),
   ];
 }
 
