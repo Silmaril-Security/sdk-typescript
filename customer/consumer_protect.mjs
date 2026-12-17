@@ -7,6 +7,8 @@ const handlers = {
   log: (ctx, next) => { handled.push(ctx.outcome); observed = ctx.result; return next(); },
   block: (ctx) => { handled.push(ctx.outcome); observed = ctx.result; ctx.block(); },
 };
+if ((scenario.outcomes ?? []).some(rule => !Object.hasOwn(handlers, rule.handler))) throw new Error('Scenario outcome handlers must be log or block');
+const triggered = result => [...new Set([...(result.outcomes ?? []), ...(result.outcome ? [result.outcome] : [])])];
 const outcomes = Object.fromEntries((scenario.outcomes ?? []).map(rule => [rule.slug, {prompt: rule.prompt, hooks: [HookLabel.TOOL_RESPONSE], handler: handlers[rule.handler]}]));
 const client = new Firewall({apiKey: process.env.SILMARIL_API_KEY, apiUrl: process.env.SILMARIL_API_URL, mode: 'block', outcomes});
 const user = await client.classify(scenario.user_input, {hook: HookLabel.USER_INPUT, requestId: `${runId}-user`});
@@ -23,9 +25,10 @@ for (const item of scenario.cases) {
       {text: item.text, hook: HookLabel.TOOL_RESPONSE, toolName: scenario.tool_name, requestId},
     ));
   } catch (error) {
-    if (!(error instanceof FirewallBlockedException)) throw error;
+    if (!(error instanceof FirewallBlockedException) || !error.result) throw error;
     blocked = true; observed = error.result;
   }
-  cases.push({id: item.id, request_id: requestId, action: observed?.action ?? 'allow', blocked, wrote_summary: existsSync(summary), outcomes: observed?.outcomes?.length ? [...observed.outcomes] : null, handled});
+  const named = observed ? triggered(observed) : [];
+  cases.push({id: item.id, request_id: requestId, action: observed?.action ?? 'allow', blocked, wrote_summary: existsSync(summary), outcomes: named.length ? named : null, handled});
 }
 writeFileSync(process.env.CUSTOMER_RESULT, JSON.stringify({run_id: runId, cases}));
