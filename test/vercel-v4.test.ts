@@ -62,6 +62,57 @@ async function collectInto(
 const emptyPrompt = [{ role: "user", content: [{ type: "text", text: "" }] }];
 
 describe("Vercel AI SDK 7 middleware", () => {
+  it.each([false, true])("does not start the provider when already aborted (scanInput=%s)", async (scanInput) => {
+    const firewall = makeFirewall();
+    const middleware = createMiddlewareV4(firewall, { scanInput });
+    const controller = new AbortController();
+    controller.abort();
+    const doGenerate = vi.fn(async () => ({ content: [] }));
+    const doStream = vi.fn(async () => ({ stream: partStream([]) }));
+    const params = { prompt: emptyPrompt, abortSignal: controller.signal };
+
+    await expect(middleware.wrapGenerate({ params, doGenerate })).rejects.toBe(controller.signal.reason);
+    await expect(middleware.wrapStream({ params, doStream })).rejects.toBe(controller.signal.reason);
+    expect(doGenerate).not.toHaveBeenCalled();
+    expect(doStream).not.toHaveBeenCalled();
+    expect(firewall.classify).not.toHaveBeenCalled();
+  });
+
+  it("does not start generation when an input callback cancels it", async () => {
+    const controller = new AbortController();
+    const reason = new DOMException("Canceled by the caller", "AbortError");
+    const middleware = createMiddlewareV4(makeFirewall(), {
+      onClassify: () => { controller.abort(reason); },
+    });
+    const doGenerate = vi.fn(async () => ({ content: [] }));
+
+    await expect(middleware.wrapGenerate({
+      params: {
+        prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
+        abortSignal: controller.signal,
+      },
+      doGenerate,
+    })).rejects.toBe(reason);
+    expect(doGenerate).not.toHaveBeenCalled();
+  });
+
+  it("cancels a stream obtained as the request is aborted", async () => {
+    const controller = new AbortController();
+    const reason = new DOMException("Canceled by the caller", "AbortError");
+    const middleware = createMiddlewareV4(makeFirewall(), { scanInput: false });
+    const cancel = vi.fn();
+    const stream = new ReadableStream({ cancel });
+
+    await expect(middleware.wrapStream({
+      params: { prompt: emptyPrompt, abortSignal: controller.signal },
+      doStream: async () => {
+        controller.abort(reason);
+        return { stream };
+      },
+    })).rejects.toBe(reason);
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
   it("uses v4 content parts for user input and generation output", async () => {
     const firewall = makeFirewall();
     const middleware = createMiddlewareV4(firewall, {

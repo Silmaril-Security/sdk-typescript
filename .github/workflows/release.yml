@@ -177,7 +177,31 @@ jobs:
       - name: Publish to the selected npm channel
         env:
           NPM_DIST_TAG: ${{ needs.plan.outputs.dist_tag }}
-        run: npm publish ./dist-package/*.tgz --access public --tag "$NPM_DIST_TAG"
+          NPM_VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          packages=(./dist-package/*.tgz)
+          if (( ${#packages[@]} != 1 )); then
+            echo "::error::Expected exactly one qualified npm tarball."
+            exit 1
+          fi
+          tarball=${packages[0]}
+          if npm publish "$tarball" --access public --tag "$NPM_DIST_TAG"; then
+            exit 0
+          else
+            publish_status=$?
+          fi
+
+          # The registry can accept the bytes before the CLI reports success.
+          registry_integrity="$(npm view "@silmaril-security/sdk@$NPM_VERSION" dist.integrity --prefer-online)"
+          tarball_integrity="sha512-$(openssl dgst -sha512 -binary "$tarball" | openssl base64 -A)"
+          if [[ "$registry_integrity" == "$tarball_integrity" ]]; then
+            echo "npm already has the qualified tarball for $NPM_VERSION."
+            exit 0
+          fi
+          echo "::error::npm did not confirm publication of the qualified tarball for $NPM_VERSION."
+          exit "$publish_status"
 
   tag:
     name: Create tag
