@@ -6,7 +6,7 @@ const rules = Object.fromEntries((scenario.outcomes ?? []).map(rule => [rule.slu
 const outcomes = Object.fromEntries(Object.entries(rules).map(([slug, rule]) => [slug, {prompt: rule.prompt, hooks: [HookLabel.TOOL_RESPONSE]}]));
 const client = new Firewall({apiKey: process.env.SILMARIL_API_KEY, apiUrl: process.env.SILMARIL_API_URL, mode: 'block', outcomes});
 function applyRules(result) {
-  const triggered = result.outcomes ?? [];
+  const triggered = [...(result.outcomes ?? []), ...(result.outcome ? [result.outcome] : [])];
   if (result.governance?.action === 'block' || triggered.length === 0 || triggered.some(slug => !Object.hasOwn(rules, slug))) return [true, []];
   const handled = [];
   for (const slug of Object.keys(rules).filter(slug => triggered.includes(slug))) {
