@@ -52,10 +52,14 @@ If a Git tag exists without a corresponding npm version, recover by bumping to
 the next patch version instead of reusing the stuck version.
 
 If the npm version exists but its tag is missing, inspect the original run to
-confirm publication succeeded and the tag job failed or did not run. A fresh workflow run on the same commit stops while
-planning, so do not bump the version or republish.
+check which job failed. A fresh run stops during planning because it cannot
+establish the published artifact's identity.
 
-- Prefer re-running only the failed `Create tag` job from the original workflow
+- If `Publish qualified tarball to npm` failed or was interrupted, rerun failed
+  jobs in the original run while its `typescript-dist` artifact is available.
+  The publish job accepts a registry version only when its integrity matches
+  that tarball, so tagging can continue for the original commit.
+- If the publish job succeeded, rerun the failed `Create tag` job from the original workflow
   run when GitHub still offers a rerun. It tags the original run's commit, then the GitHub release job runs.
 - If the original run is unavailable, first verify the published artifact's
   provenance. Identify the commit that the original workflow run published

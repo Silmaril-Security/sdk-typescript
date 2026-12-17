@@ -355,10 +355,15 @@ export function createMiddlewareV4(
     respond: (content: unknown) => T,
     discard?: (result: T) => void,
   ): Promise<T> => {
-    if (!scanInput) return run();
+    const start = (): PromiseLike<T> => {
+      params.abortSignal?.throwIfAborted();
+      return run();
+    };
+    params.abortSignal?.throwIfAborted();
+    if (!scanInput) return start();
     return alongside(
       (join, decided) => enforce(promptChecks(params.prompt), join, respond, params.abortSignal, decided),
-      run,
+      start,
       parallel,
       discard,
       (reason) => abortUpstream(params, reason),
@@ -390,12 +395,15 @@ export function createMiddlewareV4(
         }) as unknown as TResult,
       );
       if (result !== generated) return result;
-      return enforce(
+      params.abortSignal?.throwIfAborted();
+      const checked = await enforce(
         resultChecks(result),
         async () => result,
         (content) => withReply(result, replyText(content)),
         params.abortSignal,
       );
+      params.abortSignal?.throwIfAborted();
+      return checked;
     },
 
     async wrapStream<TResult extends V4StreamResult>({
@@ -415,7 +423,12 @@ export function createMiddlewareV4(
         },
       );
 
-      if (result !== streamed || (!scanOutput && !scanToolCalls)) return result;
+      if (result !== streamed) return result;
+      if (params.abortSignal?.aborted) {
+        void result.stream.cancel().catch(() => undefined);
+        params.abortSignal.throwIfAborted();
+      }
+      if (!scanOutput && !scanToolCalls) return result;
 
       const textStreams = new Map<string, StreamSegment>();
       const toolStreams = new Map<string, ToolStreamSegment>();

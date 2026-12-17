@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Exercise release decisions with local stubs for Git and the registries."""
 
+import base64
+import hashlib
 import os
 from pathlib import Path
 import subprocess
@@ -20,8 +22,13 @@ node() {
   echo "${TAG#v}"
 }
 npm() {
-  if [[ "$*" == "publish ./dist-package/*.tgz --access public --tag $NPM_DIST_TAG" ]]; then
+  if [[ "$*" == "publish ./dist-package/sdk.tgz --access public --tag $NPM_DIST_TAG" ]]; then
     printf '%s\n' "$NPM_DIST_TAG" > "$RUNNER_TEMP/publish-tag"
+    return "$PUBLISH_STATUS"
+  fi
+  if [[ "$*" == "view @silmaril-security/sdk@$NPM_VERSION dist.integrity --prefer-online" ]]; then
+    [[ -n "$REGISTRY_INTEGRITY" ]] || return 1
+    printf '%s\n' "$REGISTRY_INTEGRITY"
     return 0
   fi
   [[ "$*" == "view @silmaril-security/sdk@${TAG#v} version --json" ]] || return 99
@@ -53,7 +60,8 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.publish = next(step["run"] for step in jobs["publish"]["steps"] if step.get("name") == "Publish to the selected npm channel")
         self.release = next(step["run"] for step in jobs["github_release"]["steps"] if "run" in step)
 
-    def run_step(self, step, workdir, *, tag, registry=200, release=200, version="1.2.3", dist_tag="latest"):
+    def run_step(self, step, workdir, *, tag, registry=200, release=200, version="1.2.3",
+                 dist_tag="latest", publish_status=0, integrity=""):
         env = {
             **os.environ,
             "GITHUB_OUTPUT": str(workdir / "output"),
@@ -61,13 +69,16 @@ class ReleaseWorkflowTests(unittest.TestCase):
             "RUNNER_TEMP": str(workdir),
             "TAG": f"v{version}",
             "NPM_DIST_TAG": dist_tag,
+            "NPM_VERSION": version,
+            "PUBLISH_STATUS": str(publish_status),
+            "REGISTRY_INTEGRITY": integrity,
             "PRERELEASE": str(dist_tag == "next").lower(),
             "TAG_STATUS": str(tag),
             "REGISTRY_STATUS": str(registry),
             "RELEASE_STATUS": str(release),
         }
         return subprocess.run(
-            ["bash", "-c", STUBS + step], cwd=ROOT, env=env,
+            ["bash", "-c", STUBS + step], cwd=workdir, env=env,
             text=True, capture_output=True, check=False,
         )
 
@@ -104,6 +115,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 self.assertEqual(plan.returncode, 0, plan.stdout + plan.stderr)
                 outputs = dict(line.split("=", 1) for line in (workdir / "output").read_text().splitlines())
                 self.assertEqual(outputs["dist_tag"], expected)
+                self.qualified_tarball(workdir)
                 publish = self.run_step(self.publish, workdir, tag=2, version=version, dist_tag=outputs["dist_tag"])
                 self.assertEqual(publish.returncode, 0, publish.stdout + publish.stderr)
                 self.assertEqual((workdir / "publish-tag").read_text().strip(), expected)
@@ -112,6 +124,29 @@ class ReleaseWorkflowTests(unittest.TestCase):
                                         version=version, dist_tag=outputs["dist_tag"])
                 self.assertEqual(release.returncode, 0, release.stdout + release.stderr)
                 self.assertTrue((workdir / "release-created").exists())
+
+    @staticmethod
+    def qualified_tarball(workdir):
+        package = workdir / "dist-package" / "sdk.tgz"
+        package.parent.mkdir()
+        content = b"qualified npm distribution"
+        package.write_bytes(content)
+        checksum = base64.b64encode(hashlib.sha512(content).digest()).decode("ascii")
+        return f"sha512-{checksum}"
+
+    def test_failed_publish_accepts_only_the_qualified_tarball(self):
+        for registry_artifact in ("exact", "different", "missing"):
+            with self.subTest(registry_artifact=registry_artifact), tempfile.TemporaryDirectory() as temp:
+                workdir = Path(temp)
+                exact = self.qualified_tarball(workdir)
+                integrity = {
+                    "exact": exact,
+                    "different": "sha512-other",
+                    "missing": "",
+                }[registry_artifact]
+                result = self.run_step(self.publish, workdir, tag=2, publish_status=1, integrity=integrity)
+                self.assertEqual(result.returncode, 0 if registry_artifact == "exact" else 1,
+                                 result.stdout + result.stderr)
 
     def test_build_metadata_is_rejected(self):
         for version in ("1.3.0+build.1", "1.3.0-rc.1+build.2"):

@@ -56,6 +56,10 @@
 - Deprecate `classifyBatch()`. Send one `classify()` per input. It throws
   `OutcomesCompatibilityError` when an item's hook would send custom outcomes,
   because a batch cannot carry them.
+## 1.0.10
+
+- Honor cancellation before starting a Vercel AI SDK 7 provider and when it returns.
+- Let a retry of a failed npm publish job recognize the original qualified tarball.
 
 ## 1.0.9
 
