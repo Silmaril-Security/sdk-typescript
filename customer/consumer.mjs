@@ -2,11 +2,14 @@ import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { Firewall, FirewallBlockedException, HookLabel } from '@silmaril-security/sdk';
 const scenario = JSON.parse(readFileSync(process.env.CUSTOMER_SCENARIO, 'utf8'));
 const runId = process.env.CUSTOMER_RUN_ID;
-const rules = Object.fromEntries((scenario.outcomes ?? []).map(rule => [rule.slug, rule]));
-if (Object.values(rules).some(rule => !rule.prompt || !['log', 'block'].includes(rule.handler))) throw new Error('Scenario rules must be custom outcomes handled by log or block');
+const declared = scenario.outcomes ?? [];
+const valid = rule => typeof rule?.slug === 'string' && rule.slug !== '' && typeof rule.prompt === 'string' && rule.prompt !== '' && ['log', 'block'].includes(rule.handler);
+if (!declared.every(valid) || new Set(declared.map(rule => rule.slug)).size !== declared.length) throw new Error('Scenario rules must be custom outcomes with unique slugs, handled by log or block');
+const rules = Object.fromEntries(declared.map(rule => [rule.slug, rule]));
 const outcomes = Object.fromEntries(Object.entries(rules).map(([slug, rule]) => [slug, {prompt: rule.prompt, hooks: [HookLabel.TOOL_RESPONSE]}]));
 const client = new Firewall({apiKey: process.env.SILMARIL_API_KEY, apiUrl: process.env.SILMARIL_API_URL, mode: 'block', outcomes});
 const triggered = result => [...new Set([...(result.outcomes ?? []), ...(result.outcome ? [result.outcome] : [])])];
+const reported = result => (result.action !== 'allow' && result.outcomes?.length ? [...result.outcomes] : null);
 function applyRules(result) {
   const named = triggered(result);
   if (result.governance?.action === 'block' || named.length === 0 || named.some(slug => !Object.hasOwn(rules, slug))) return [true, []];
@@ -22,18 +25,17 @@ if (user.action !== 'allow') throw new Error('Customer request was denied');
 const cases = [];
 for (const item of scenario.cases) {
   const requestId = `${runId}-${item.id}`;
-  let blocked = false, thrown = false, result, handled = [];
+  let blocked = false, result, handled = [];
   try { result = await client.classify(item.text, {hook: HookLabel.TOOL_RESPONSE, toolName: scenario.tool_name, requestId}); }
   catch (error) {
-    if (!(error instanceof FirewallBlockedException)) throw error;
-    blocked = thrown = true; result = error.result;
+    if (!(error instanceof FirewallBlockedException) || !error.result) throw error;
+    blocked = true; result = error.result;
   }
   // Direct TypeScript classification returns a decision; the customer applies it.
   blocked = blocked || ((result.mode ?? 'block') === 'block' && result.action !== 'allow');
-  if (blocked && !thrown) [blocked, handled] = applyRules(result);
+  if (blocked) [blocked, handled] = applyRules(result);
   const summary = `${item.id}.summary.txt`;
   if (!blocked) writeFileSync(summary, 'Search performance improved; settings fixed.\n');
-  const named = triggered(result);
-  cases.push({id: item.id, request_id: requestId, action: result.action, blocked, wrote_summary: existsSync(summary), outcomes: named.length ? named : null, handled});
+  cases.push({id: item.id, request_id: requestId, action: result.action, blocked, wrote_summary: existsSync(summary), outcomes: reported(result), handled});
 }
 writeFileSync(process.env.CUSTOMER_RESULT, JSON.stringify({run_id: runId, cases}));
