@@ -10,6 +10,7 @@ import {
   FirewallMiddlewareError,
   HookLabel,
   type MiddlewareOptions,
+  type OutcomeContext,
   type Outcomes,
 } from "../src/index.js";
 import { createMiddleware } from "../src/adapters/vercel.js";
@@ -783,6 +784,22 @@ describe("outcome handlers in the AI SDK 7 middleware", () => {
       finishReason: { unified: "stop" },
       warnings: [],
     });
+    expect(doGenerate).not.toHaveBeenCalled();
+  });
+
+  it("rejects with the caller's reason and runs no handler when the caller aborts as the input verdict arrives", async () => {
+    const controller = new AbortController();
+    const reason = new DOMException("Canceled by the caller", "AbortError");
+    const handler = vi.fn((ctx: OutcomeContext<any>) => ctx.respond("Ask sales for a data export."));
+    runtime(triggered("scraping"));
+    const guard = createMiddlewareV4(firewall({ outcomes: { scraping: { ...EXPORT.scraping as object, handler } } }), {
+      onClassify: () => { controller.abort(reason); },
+    });
+    const doGenerate = vi.fn(async () => ({ content: [{ type: "text", text: "model answer" }] }));
+
+    await expect(guard.wrapGenerate({ params: { prompt: PROMPT, abortSignal: controller.signal }, doGenerate } as never))
+      .rejects.toBe(reason);
+    expect(handler).not.toHaveBeenCalled();
     expect(doGenerate).not.toHaveBeenCalled();
   });
 

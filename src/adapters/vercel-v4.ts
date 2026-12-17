@@ -277,7 +277,7 @@ export function createMiddlewareV4(
     "maxBufferedParts",
   );
 
-  const enforce = createEnforcer(firewall, options, { mode: requestedMode, background, parallel });
+  const enforce = createEnforcer(firewall, options, { mode: requestedMode, background, parallel, cancellable: true });
 
   const passed: { readonly reply?: string } = {};
 
