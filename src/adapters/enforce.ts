@@ -19,7 +19,7 @@ export interface EnforcementPlan {
   /** Shadow and Warn checks that run detached from the model call. */
   readonly background: boolean;
   readonly parallel: boolean;
-  /** End the call with the caller's abort reason when a verdict or its callback finds the signal aborted. */
+  /** End the call with the caller's abort reason when the signal is aborted as a verdict arrives, after its callback, or once its handlers return. */
   readonly cancellable?: boolean;
 }
 
