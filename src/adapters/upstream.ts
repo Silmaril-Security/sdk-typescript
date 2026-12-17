@@ -60,18 +60,24 @@ function releasing<C>(stream: ReadableStream<C>, release: () => void): ReadableS
         const next = await reader.read();
         if (next.done) {
           release();
+          reader.releaseLock();
           controller.close();
         } else {
           controller.enqueue(next.value);
         }
       } catch (error) {
         release();
+        reader.releaseLock();
         throw error;
       }
     },
     async cancel(reason) {
       release();
-      await reader.cancel(reason);
+      try {
+        await reader.cancel(reason);
+      } finally {
+        reader.releaseLock();
+      }
     },
   }, { highWaterMark: 0 });
 }

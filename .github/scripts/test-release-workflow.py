@@ -21,13 +21,22 @@ git() {
 node() {
   echo "${TAG#v}"
 }
+sleep() { :; }
 npm() {
   if [[ "$*" == "publish ./dist-package/sdk.tgz --access public --tag $NPM_DIST_TAG" ]]; then
     printf '%s\n' "$NPM_DIST_TAG" > "$RUNNER_TEMP/publish-tag"
     return "$PUBLISH_STATUS"
   fi
-  if [[ "$*" == "view @silmaril-security/sdk@$NPM_VERSION dist.integrity --prefer-online" ]]; then
-    [[ -n "$REGISTRY_INTEGRITY" ]] || return 1
+  if [[ "$*" == "view @silmaril-security/sdk@$NPM_VERSION dist.integrity --prefer-online --fetch-retries=0 --fetch-timeout=10000" ]]; then
+    local attempt=1
+    if [[ -f "$RUNNER_TEMP/lookup-attempt" ]]; then
+      attempt=$(( $(cat "$RUNNER_TEMP/lookup-attempt") + 1 ))
+    fi
+    echo "$attempt" > "$RUNNER_TEMP/lookup-attempt"
+    if (( attempt <= LOOKUP_FAILURES )) || [[ -z "$REGISTRY_INTEGRITY" ]]; then
+      echo "registry metadata unavailable" >&2
+      return 3
+    fi
     printf '%s\n' "$REGISTRY_INTEGRITY"
     return 0
   fi
@@ -61,7 +70,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.release = next(step["run"] for step in jobs["github_release"]["steps"] if "run" in step)
 
     def run_step(self, step, workdir, *, tag, registry=200, release=200, version="1.2.3",
-                 dist_tag="latest", publish_status=0, integrity=""):
+                 dist_tag="latest", publish_status=0, integrity="", lookup_failures=0):
         env = {
             **os.environ,
             "GITHUB_OUTPUT": str(workdir / "output"),
@@ -72,6 +81,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
             "NPM_VERSION": version,
             "PUBLISH_STATUS": str(publish_status),
             "REGISTRY_INTEGRITY": integrity,
+            "LOOKUP_FAILURES": str(lookup_failures),
             "PRERELEASE": str(dist_tag == "next").lower(),
             "TAG_STATUS": str(tag),
             "REGISTRY_STATUS": str(registry),
@@ -147,6 +157,23 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 result = self.run_step(self.publish, workdir, tag=2, publish_status=1, integrity=integrity)
                 self.assertEqual(result.returncode, 0 if registry_artifact == "exact" else 1,
                                  result.stdout + result.stderr)
+
+    def test_failed_publish_retries_missing_integrity_but_rejects_a_mismatch_immediately(self):
+        for lookup_failures, matches, expected_attempts, expected_exit in (
+            (2, True, 3, 0), (0, False, 1, 7), (5, True, 5, 7),
+        ):
+            with self.subTest(lookup_failures=lookup_failures, matches=matches), tempfile.TemporaryDirectory() as temp:
+                workdir = Path(temp)
+                exact = self.qualified_tarball(workdir)
+                result = self.run_step(
+                    self.publish, workdir, tag=2, publish_status=7,
+                    integrity=exact if matches else "sha512-other",
+                    lookup_failures=lookup_failures,
+                )
+                self.assertEqual(result.returncode, expected_exit, result.stdout + result.stderr)
+                self.assertEqual(int((workdir / "lookup-attempt").read_text()), expected_attempts)
+                if lookup_failures == 5:
+                    self.assertIn("registry metadata unavailable", result.stderr)
 
     def test_build_metadata_is_rejected(self):
         for version in ("1.3.0+build.1", "1.3.0-rc.1+build.2"):

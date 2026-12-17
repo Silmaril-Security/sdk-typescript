@@ -209,7 +209,8 @@ describe.each<[string, Create]>([
       } as never)).rejects.toThrow("provider down");
       expect(listening()).toBe(0);
 
-      const read = (await middleware.wrapStream({ params: await linked(), doStream: async () => ({ stream: parts() }) } as never)) as {
+      const finishedProvider = parts();
+      const read = (await middleware.wrapStream({ params: await linked(), doStream: async () => ({ stream: finishedProvider }) } as never)) as {
         stream: ReadableStream<unknown>;
       };
       expect(listening()).toBe(1);
@@ -218,10 +219,14 @@ describe.each<[string, Create]>([
       expect(delivered).toEqual([{ type: "text-delta", id: "1", delta: "answer" }]);
       expect(listening()).toBe(0);
 
-      const cancelled = (await middleware.wrapStream({ params: await linked(), doStream: async () => ({ stream: parts() }) } as never)) as {
+      expect(finishedProvider.locked).toBe(false);
+
+      const cancelledProvider = parts();
+      const cancelled = (await middleware.wrapStream({ params: await linked(), doStream: async () => ({ stream: cancelledProvider }) } as never)) as {
         stream: ReadableStream<unknown>;
       };
       await cancelled.stream.cancel();
+      expect(cancelledProvider.locked).toBe(false);
       expect(listening()).toBe(0);
 
       const streaming = await linked();
