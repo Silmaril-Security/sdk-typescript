@@ -527,6 +527,24 @@ describe("outcome handlers in protect()", () => {
     }
   });
 
+  it.each<[string, OutcomeHandler<string>]>([
+    ["replies without next()", (ctx) => ctx.respond("reply") as string],
+    ["catches the block around next()", async (_ctx, next) => {
+      try {
+        return await next();
+      } catch {
+        return "fallback";
+      }
+    }],
+  ])("blocks on a triggered outcome no rule declares before a built-in outcome's handler that %s runs", async (_name, handler) => {
+    runtime(triggered("secret_exposure", "prompt_attack"));
+    const ran = vi.fn(handler);
+    const fw = firewall({ outcomes: { secret_exposure: { handler: ran } } });
+
+    await expect(fw.protect(async () => "answer", INPUT)).rejects.toBeInstanceOf(FirewallBlockedException);
+    expect(ran).not.toHaveBeenCalled();
+  });
+
   it("runs a built-in outcome's handler, which may throw or log and continue, before a plain custom rule blocks", async () => {
     class SecurityPolicyError extends Error {}
     const logged = vi.fn();

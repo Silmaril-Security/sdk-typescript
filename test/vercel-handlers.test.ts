@@ -490,6 +490,30 @@ describe("streamed output held for a rule that applies to it", () => {
     }
   });
 
+  it("releases a turn with tool calls and no text, unchecked, once the model's stream ends", async () => {
+    const toolsOnly = new MockLanguageModelV3({
+      doStream: async () => ({
+        stream: simulateReadableStream({
+          chunks: [
+            { type: "stream-start", warnings: [] },
+            { type: "response-metadata", id: "r1" },
+            { type: "tool-input-start", id: "c1", toolName: "run" },
+            { type: "tool-input-delta", id: "c1", delta: "{}" },
+            { type: "tool-input-end", id: "c1" },
+            { type: "tool-call", toolCallId: "c1", toolName: "run", input: "{}" },
+            { type: "finish", finishReason: STOP, usage: USAGE },
+          ] as LanguageModelV3StreamPart[],
+        }),
+      }),
+    });
+    const seen = await parts(toolsOnly, rule(), [CLEAN]);
+
+    expect(seen.map((part) => part.type)).toEqual(
+      ["stream-start", "response-metadata", "tool-input-start", "tool-input-delta", "tool-input-end", "tool-call", "finish"],
+    );
+    expect(vi.mocked(globalThis.fetch).mock.calls).toHaveLength(1);
+  });
+
   it.each(["blocks", "replies"])("holds the provider's raw chunks with the content and drops them when the rule %s", async (action) => {
     const raw = new MockLanguageModelV3({
       doStream: async () => ({

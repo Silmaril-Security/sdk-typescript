@@ -459,8 +459,8 @@ tool-input block started without its end. A turn with tool calls and no text
 gets no verdict and is released when the model's stream ends. A custom outcome
 without `hooks` applies to `llm_output` too, so with one configured every
 streamed answer is held. Since nothing reaches the caller while a turn is held,
-set the AI SDK's `timeout.chunkMs` above the time a whole turn can take,
-reasoning included, or leave it unset. Held
+set AI SDK 6's `timeout.chunkMs` (6.0.24 and later) above the time a whole
+turn can take, reasoning included, or leave it unset. Held
 stream parts are limited to 32 MiB in total, counted by their JSON size. That
 middleware checks tool calls in `generateText` only; streamed tool calls are
 checked by the AI SDK 7 middleware.
@@ -486,6 +486,12 @@ waiting when the check failed rejects with it, and a later one does not. An
 error from a check that failed before any `flush()` was waiting is reported
 only through the background-failure warning, a `console.warn` of
 `silmaril.firewall: background classification failed`.
+
+A deployment that rate-limits admits 30 distinct sets of custom outcomes per
+organization or API key per minute; a set sent again within the minute does
+not count twice. Past that it answers 429 with `Retry-After`; once the
+SDK's retries run out the call gets a `SilmarilApiError`, which `failOpen`
+lets through. Keep rule sets stable instead of building prompts per request.
 
 ## Options
 

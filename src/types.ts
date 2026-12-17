@@ -236,6 +236,7 @@ export interface MiddlewareOptions {
   mode?: FirewallMode;
   /** @deprecated Use mode: "shadow" or mode: "block". */
   shadowMode?: boolean;
+  /** Called with each block as it is raised, including one an earlier outcome handler then catches and replies to. */
   onBlocked?: (err: Error) => void;
   onClassify?: (event: ClassifyEvent) => void;
   /** Run the input check beside the model call and withhold the result until its verdict. */
