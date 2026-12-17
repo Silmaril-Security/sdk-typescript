@@ -8,9 +8,12 @@ export {
 
 export {
   FirewallBlockedException,
+  FirewallMiddlewareError,
+  OutcomesCompatibilityError,
   PromptBlockedException,
   ReviewCompatibilityError,
   SilmarilApiError,
+  isOutcomesCompatibilityError,
 } from "./exceptions.js";
 export type { MalformedInputDetails } from "./exceptions.js";
 
@@ -57,6 +60,10 @@ export type {
   FirewallOptions,
   ClassifyOptions,
   ClassifyBatchOptions,
+  OutcomeContext,
+  OutcomeHandler,
+  OutcomeRule,
+  Outcomes,
   ProtectOptions,
   LangChainAdapterOptions,
   LangChainFirewallHandler,

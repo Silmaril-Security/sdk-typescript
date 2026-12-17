@@ -64,6 +64,23 @@ describe("Vercel middleware — wrapGenerate", () => {
     expect(doGenerate).not.toHaveBeenCalled();
   });
 
+  it("does not report a verdict that arrives after cancellation", async () => {
+    const { firewall } = makeFirewall([{ action: "allow" }]);
+    const controller = new AbortController();
+    const reason = new Error("caller canceled");
+    const onClassify = vi.fn();
+    vi.mocked(firewall.classify).mockImplementationOnce(async () => {
+      controller.abort(reason);
+      return { action: "allow" };
+    });
+
+    await expect(createMiddleware(firewall, { onClassify }).wrapGenerate({
+      params: { abortSignal: controller.signal, prompt: [{ role: "user", content: "Hello" }] },
+      doGenerate: async () => ({ text: "Response" }),
+    })).rejects.toBe(reason);
+    expect(onClassify).not.toHaveBeenCalled();
+  });
+
   it("returns cancellation when the final classification callback aborts generation", async () => {
     const { firewall } = makeFirewall([{ action: "allow" }]);
     const controller = new AbortController();

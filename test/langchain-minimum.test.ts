@@ -1,14 +1,39 @@
 // This suite intentionally imports only LangChain core. It also runs against
 // the supported minimum core version without LangGraph or Deep Agents APIs.
-import { AIMessage } from "@langchain/core/messages";
+import { AIMessage, ToolMessage } from "@langchain/core/messages";
+import { tool } from "@langchain/core/tools";
 import { FakeListChatModel } from "@langchain/core/utils/testing";
 import { RunnableBinding, RunnableLambda } from "@langchain/core/runnables";
 import { describe, expect, it, vi } from "vitest";
 
-import { ALL_HOOKS, Firewall } from "../src/index.js";
+import { ALL_HOOKS, Firewall, HookLabel } from "../src/index.js";
 import { protectLangChainRunnable } from "../src/adapters/langchain.js";
 
 describe("minimum LangChain compatibility", () => {
+  it("replies to a protected tool's tool call with its ToolMessage", async () => {
+    const fw = new Firewall({
+      apiKey: "test",
+      apiUrl: "https://test.invalid/classify",
+      outcomes: {
+        bulk_export: { prompt: "Exports customer rows.", hooks: [HookLabel.TOOL_CALL], handler: (ctx) => ctx.respond("Denied.") },
+      },
+    });
+    fw.classify = vi.fn(async () => ({
+      action: "block", mode: "block", source: "model", outcome: "bulk_export", outcomes: ["bulk_export"],
+    })) as typeof fw.classify;
+    const exportCustomers = tool(async () => "rows", {
+      name: "export_customers",
+      description: "Export customer records.",
+      schema: { type: "object", properties: { limit: { type: "number" } } },
+    });
+
+    const reply = await (await protectLangChainRunnable(fw, exportCustomers))
+      .invoke({ name: "export_customers", args: { limit: 5 }, id: "call-1", type: "tool_call" });
+
+    expect(reply).toBeInstanceOf(ToolMessage);
+    expect(reply).toMatchObject({ content: "Denied.", tool_call_id: "call-1" });
+  });
+
   it("keeps native identity across reusable nested runnable/model executions", async () => {
     const fw = new Firewall({ apiKey: "test", apiUrl: "https://test.invalid/classify" });
     const ids: unknown[] = [];

@@ -1,5 +1,68 @@
 # Changelog
 
+## 1.1.0
+
+- Add custom outcomes (Classify contract 2.1.0). Rules are set with `outcomes`
+  on the client, an adapter, or a call, are sent as a flat `{ slug: prompt }`
+  map, and every triggered outcome is returned in `result.outcomes`.
+- Add outcome handlers. In Block mode `protect()` and the Vercel AI SDK,
+  LangChain.js and Deep Agents adapters run each triggered outcome's
+  `(ctx, next)` handler, which can continue, replace the result, or throw.
+  A triggered outcome no rule declares blocks before any handler runs.
+  Otherwise handlers run rules without a prompt, which handle the served
+  model's built-in outcomes, first, then custom outcomes, each as declared; a
+  rule without a handler blocks at its place. `ctx.respond(content)` builds an
+  adapter's own reply, and `ctx.respond()` with nothing throws
+  `FirewallMiddlewareError`. The LangChain.js and Deep Agents adapters send any
+  other returned value through `ctx.respond`, and the Vercel AI SDK middleware
+  a returned string. A handler that returns nothing without calling `next()`
+  leaves the block standing.
+- A slug is checked only for its shape. The deployment decides which slugs
+  clash with its built-in outcomes.
+- A rule that names `hooks` applies only on calls with one of them. A call
+  without a hook throws while a custom outcome is limited to hooks; a rule
+  without a prompt that names hooks does not apply to it.
+- Add `OutcomesCompatibilityError`, thrown when custom outcomes were sent and
+  the deployment did not evaluate or refused them, and `FirewallMiddlewareError`.
+  A call with custom outcomes never falls back to `/classify`: `/v2/classify`
+  answering 404 or 405, or 403 with API Gateway's missing-route answer, throws
+  it. Any other 403 stays a `SilmarilApiError`, so fail-open adapters fail open.
+  A refusal is a 422 whose `detail` names `outcome` or `outcomes` as a word in
+  any case, or lists an error located in `outcomes`. A response whose
+  `outcomes` field is malformed throws it when custom outcomes were sent;
+  otherwise the field and the response's `outcome` are ignored.
+- `flush()` can now reject: it rejects with the `OutcomesCompatibilityError` of
+  a background check that failed while it waited and sent custom outcomes to a
+  deployment that did not evaluate them. A later `flush()` does not.
+- `protectLangChainRunnable` returns a handler's reply from `invoke()`, `stream()`
+  and each item of `batch()`, as a chat model's message or chunk when it
+  protects one. A reply is returned by the protected runnable it was raised
+  for, so a protected model called inside a protected tool does not take the
+  tool's reply as its own answer. A reply to a step nested inside a protected
+  runnable that is neither a chat model nor a tool blocks instead. `batch()`
+  keeps to the `maxConcurrency` of the runnable's config.
+- The Vercel AI SDK middleware now aborts a model call started beside an input
+  check when that check blocks, replies, or fails. On Node.js without
+  `AbortSignal.any`, it stops following the caller's signal once the call ends. The AI SDK 5 and 6 middleware
+  holds a streamed turn, raw chunks included, from its first content part for
+  its verdict in Block mode when a rule applies to `llm_output`.
+- In the Vercel AI SDK middleware a caller's abort wins over a handler's
+  reply. When the caller aborts as a verdict arrives, no handler runs. When it
+  aborts while a handler decides, no model call starts and no reply is
+  returned. The call rejects, or a streamed answer errors, with the caller's
+  reason, unless a handler keeps the block, which then stands. The AI SDK 7
+  middleware now checks for an abort as a verdict arrives, as the AI SDK 5
+  and 6 middleware already did.
+- The LangChain.js handler classifies a tool's output by its content. It sent
+  a `ToolMessage` as `"[object ToolMessage]"` before, so tool output can now
+  get `tool_response` verdicts it did not get before.
+- A verdict remembered for a conversation is keyed by the custom outcomes it
+  was reached under.
+- Export `VercelV4CallOptions`, `VercelV4GenerateResult` and
+  `VercelV4StreamPart`.
+- Deprecate `classifyBatch()`. Send one `classify()` per input. It throws
+  `OutcomesCompatibilityError` when an item's hook would send custom outcomes,
+  because a batch cannot carry them.
 ## 1.0.10
 
 - Honor cancellation before starting a Vercel AI SDK 7 provider and when it returns.

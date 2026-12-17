@@ -1,6 +1,7 @@
 // Copyright (c) 2024-2026 Silmaril Security Inc. All rights reserved.
 
 import { AIMessage, HumanMessage, ToolMessage } from "@langchain/core/messages";
+import { ChatPromptTemplate } from "@langchain/core/prompts";
 import { FakeListChatModel } from "@langchain/core/utils/testing";
 import { describe, expect, it, vi } from "vitest";
 
@@ -180,6 +181,27 @@ describe("LangChain adapter with parallel", () => {
     expect(result).toBeInstanceOf(AIMessage);
     expect(held.calls.map((call) => call.hook)).toEqual([HookLabel.USER_INPUT, HookLabel.LLM_OUTPUT]);
     expect(held.calls.every((call) => call.conversationId === "conversation-1")).toBe(true);
+  });
+
+  it("withholds a piped stream's chunks until a deferred input block lands", async () => {
+    const held = heldFirewall(["block"]);
+    const model = await protectLangChainRunnable(
+      held.firewall, new FakeListChatModel({ responses: ["done"] }), { parallel: true },
+    );
+    const chain = ChatPromptTemplate.fromMessages([["human", "{question}"]]).pipe(model);
+    const delivered: unknown[] = [];
+
+    const reading = (async () => {
+      for await (const chunk of await chain.stream({ question: "attack" })) delivered.push(chunk);
+    })();
+    reading.catch(() => undefined);
+    await held.started;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(delivered).toEqual([]);
+    held.release();
+
+    await expect(reading).rejects.toBeInstanceOf(FirewallBlockedException);
+    expect(delivered).toEqual([]);
   });
 
   it("withholds a protected model's output for a blocked input", async () => {

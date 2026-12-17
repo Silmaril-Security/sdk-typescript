@@ -4,6 +4,8 @@
 
 import { AsyncLocalStorage } from "node:async_hooks";
 
+import { isOutcomesCompatibilityError } from "./exceptions.js";
+
 export const DEFAULT_MAX_CONCURRENT = 32;
 export const DEFAULT_MAX_QUEUED = 64;
 const BACKGROUND_RETRIES = 1;
@@ -50,6 +52,8 @@ export class PendingVerdicts {
   private readonly depths = new Map<string, number>();
   private readonly outstanding = new Set<Promise<unknown>>();
   private readonly waiting: Array<() => void> = [];
+  private readonly flushes = new Set<{ unevaluated?: Error }>();
+  private draining: Promise<void> | undefined;
   private running = 0;
   private background = 0;
 
@@ -82,12 +86,38 @@ export class PendingVerdicts {
     pending.then(release, release);
     return pending.catch((error: unknown) => {
       reportBackground("background classification failed", error);
+      if (isOutcomesCompatibilityError(error)) {
+        for (const flush of this.flushes) flush.unevaluated ??= error;
+      }
       return undefined;
     });
   }
 
-  /** Wait until every classification started so far has finished. */
+  /**
+   * Wait until every classification started so far has finished. Rejects with
+   * the first `OutcomesCompatibilityError` a background classification hit
+   * while this drain waited, which nothing else would surface; a later drain
+   * does not see it.
+   */
   async drain(): Promise<void> {
+    const flush: { unevaluated?: Error } = {};
+    this.flushes.add(flush);
+    try {
+      do {
+        this.draining ??= this.settle().finally(() => {
+          this.draining = undefined;
+        });
+        await this.draining;
+      } while (this.outstanding.size > 0);
+    } finally {
+      this.flushes.delete(flush);
+    }
+    if (flush.unevaluated !== undefined) {
+      throw flush.unevaluated;
+    }
+  }
+
+  private async settle(): Promise<void> {
     while (this.outstanding.size > 0) {
       await Promise.allSettled([...this.outstanding]);
     }
@@ -174,24 +204,69 @@ export class PendingVerdicts {
   }
 }
 
-/** Run an operation beside its check and discard the result when the check fails. */
+/**
+ * Run an operation behind the check that decides its result: after it, or
+ * beside it when `parallel`. `decide` resolves with the operation's result, by
+ * calling `join`, or with a replacement, and calls `decided` when its verdict
+ * arrives. Until then a parallel operation's failure ends the call at once;
+ * after it the failure reaches the handlers through `join`. An operation whose
+ * result was not returned is aborted, unless it has already failed, and its
+ * result discarded.
+ */
 export async function alongside<T>(
-  check: Promise<unknown>,
+  decide: (join: () => Promise<T>, decided: () => void) => Promise<T>,
   run: () => PromiseLike<T>,
+  parallel: boolean,
   discard: (result: T) => void = () => undefined,
+  abort: (reason: unknown) => void = () => undefined,
 ): Promise<T> {
-  const running = Promise.resolve().then(run);
+  let produced: { readonly value: T } | undefined;
+  let running: Promise<T> | undefined;
+  let rejected = false;
+  const start = (): Promise<T> => running ??= Promise.resolve().then(run).then(
+    (value) => {
+      produced = { value };
+      return value;
+    },
+    (error: unknown) => {
+      rejected = true;
+      throw error;
+    },
+  );
+  let decided = !parallel;
+  const failed = parallel
+    ? new Promise<never>((_resolve, reject) => start().catch((error: unknown) => {
+      if (!decided) reject(error);
+    }))
+    : new Promise<never>(() => undefined);
+  failed.catch(() => undefined);
+  const drop = (reason: unknown): void => {
+    if (running === undefined) return;
+    if (!rejected) abort(reason);
+    running.then(discard, () => undefined);
+  };
   try {
-    const [result] = await Promise.all([running, check]);
+    const result = await Promise.race([failed, decide(start, () => { decided = true; })]);
+    if (produced === undefined || !Object.is(produced.value, result)) {
+      drop(new DOMException("An outcome handler replaced the result", "AbortError"));
+    }
     return result;
   } catch (error) {
-    running.then(discard, () => undefined);
+    drop(error);
     throw error;
   }
 }
 
+const enclosing = new AsyncLocalStorage<readonly object[]>();
+
+/** Run a deferred decision so that a join made from inside it waits only for verdicts deferred inside it. */
+export function decision<T>(run: () => Promise<T>): Promise<T> {
+  return enclosing.run([...enclosing.getStore() ?? [], {}], run);
+}
+
 interface DeferredVerdict {
   readonly promise: Promise<unknown>;
+  readonly deferredInside: readonly object[];
   passed: boolean;
   failed: boolean;
   failure: unknown;
@@ -206,7 +281,9 @@ export class Deferred {
   private readonly scopes = new Map<string, DeferredVerdict[]>();
 
   add(scope: string, promise: Promise<unknown>): void {
-    const verdict: DeferredVerdict = { promise, passed: false, failed: false, failure: undefined };
+    const verdict: DeferredVerdict = {
+      promise, deferredInside: enclosing.getStore() ?? [], passed: false, failed: false, failure: undefined,
+    };
     promise.then(
       () => { verdict.passed = true; },
       (error: unknown) => {
@@ -219,9 +296,14 @@ export class Deferred {
     this.scopes.set(scope, verdicts);
   }
 
-  /** Wait for every verdict in the scope and throw the first failure. */
+  /**
+   * Wait for the scope's verdicts and throw the first failure. A join made from
+   * inside a decision waits only for the verdicts deferred inside it.
+   */
   async join(scope: string): Promise<void> {
+    const inside = enclosing.getStore() ?? [];
     for (const verdict of [...this.scopes.get(scope) ?? []]) {
+      if (!inside.every((entered) => verdict.deferredInside.includes(entered))) continue;
       await verdict.promise.catch(() => undefined);
       if (verdict.failed) {
         throw verdict.failure;
