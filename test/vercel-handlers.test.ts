@@ -797,7 +797,7 @@ describe("outcome handlers in the AI SDK 7 middleware", () => {
     });
     const doGenerate = vi.fn(async () => ({ content: [{ type: "text", text: "model answer" }] }));
 
-    await expect(guard.wrapGenerate({ params: { prompt: PROMPT, abortSignal: controller.signal }, doGenerate } as never))
+    await expect(guard.wrapGenerate({ params: { prompt: PROMPT, abortSignal: controller.signal }, doGenerate }))
       .rejects.toBe(reason);
     expect(handler).not.toHaveBeenCalled();
     expect(doGenerate).not.toHaveBeenCalled();
