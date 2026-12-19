@@ -55,7 +55,7 @@ import type {
   Severity,
 } from "./types.js";
 
-export const SDK_VERSION = "1.1.1";
+export const SDK_VERSION = "1.2.0";
 export const DEFAULT_TIMEOUT_MS = 10_000;
 const VERSION_1_PATH = "/classify";
 const VERSION_2_PATH = "/v2/classify";
@@ -133,13 +133,10 @@ function classifyEndpoints(apiUrl: string): ClassifyEndpoints {
 }
 
 function validateReview(value: unknown, name: string): ReviewLevel | undefined {
-  if (value === undefined) {
-    return undefined;
+  if (value === undefined || value === "standard" || value === "deep" || value === "decision") {
+    return value;
   }
-  if (value !== "standard" && value !== "deep") {
-    throw new Error(`Firewall: ${name} must be standard or deep`);
-  }
-  return value;
+  throw new Error(`Firewall: ${name} must be standard, deep, or decision`);
 }
 
 function resolveReview(perCallReview: unknown, clientReview?: ReviewLevel): ReviewLevel | undefined {
@@ -258,6 +255,10 @@ function refusesOutcomes(error: unknown): error is SilmarilApiError {
     ? OUTCOME_REFUSAL.test(detail)
     : Array.isArray(detail)
       && detail.some((entry) => isRecord(entry) && Array.isArray(entry.loc) && entry.loc.includes("outcomes"));
+}
+
+function version2Unserved(error: unknown): error is SilmarilApiError {
+  return error instanceof SilmarilApiError && VERSION_1_FALLBACK_STATUSES.has(error.status);
 }
 
 function missingRoute(error: unknown): error is SilmarilApiError {
@@ -1078,7 +1079,8 @@ export class Firewall {
       requestedReview,
       outcomesSent,
     );
-    if (!this.version1Only || outcomesSent) {
+    const version2Only = outcomesSent || requestedReview === "decision";
+    if (!this.version1Only || version2Only) {
       try {
         return decode(await this.postWithRetry(this.endpoints.version2, body, callerSignal));
       } catch (error) {
@@ -1094,7 +1096,10 @@ export class Firewall {
             { cause: error },
           );
         }
-        if (outcomesSent || !(error instanceof SilmarilApiError) || !VERSION_1_FALLBACK_STATUSES.has(error.status)) {
+        if (requestedReview === "decision" && version2Unserved(error)) {
+          throw new ReviewCompatibilityError(requestedReview, undefined, { cause: error });
+        }
+        if (version2Only || !version2Unserved(error)) {
           throw error;
         }
       }

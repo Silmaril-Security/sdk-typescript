@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.2.0
+
+- Add the `decision` review level (Classify contract 2.2.0). The decision model
+  answers for every item and no judge runs, so its results carry no
+  `confidence` or `severity`. It is accepted as a client default and per call.
+- A call with decision review never falls back to `/classify`, even after the
+  client remembered a fallback. When `/v2/classify` answers it with 403, 404 or
+  405, it throws `ReviewCompatibilityError` with no `acknowledgedReview` and the
+  API error as its `cause`. A call that also sends custom outcomes keeps the
+  custom outcomes rules first.
+- Vendor Classify contract 2.2.0.
+
 ## 1.1.1
 
 - Release the upstream stream reader after completion, failure or cancellation on early Node 20.
