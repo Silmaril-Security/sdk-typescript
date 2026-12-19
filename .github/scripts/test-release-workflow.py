@@ -23,6 +23,12 @@ node() {
 }
 sleep() { :; }
 npm() {
+  if [[ "$*" == "view @silmaril-security/sdk dist-tags.latest --prefer-online" ]]; then
+    [[ "$NPM_DIST_TAG" == latest ]] || return 99
+    [[ "$LATEST" != unavailable ]] || return 3
+    echo "$LATEST"
+    return 0
+  fi
   if [[ "$*" == "publish ./dist-package/sdk.tgz --access public --tag $NPM_DIST_TAG" ]]; then
     printf '%s\n' "$NPM_DIST_TAG" > "$RUNNER_TEMP/publish-tag"
     return "$PUBLISH_STATUS"
@@ -70,7 +76,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.release = next(step["run"] for step in jobs["github_release"]["steps"] if "run" in step)
 
     def run_step(self, step, workdir, *, tag, registry=200, release=200, version="1.2.3",
-                 dist_tag="latest", publish_status=0, integrity="", lookup_failures=0):
+                 dist_tag="latest", publish_status=0, integrity="", lookup_failures=0, latest="1.2.2"):
         env = {
             **os.environ,
             "GITHUB_OUTPUT": str(workdir / "output"),
@@ -79,6 +85,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
             "TAG": f"v{version}",
             "NPM_DIST_TAG": dist_tag,
             "NPM_VERSION": version,
+            "LATEST": latest,
             "PUBLISH_STATUS": str(publish_status),
             "REGISTRY_INTEGRITY": integrity,
             "LOOKUP_FAILURES": str(lookup_failures),
@@ -134,6 +141,18 @@ class ReleaseWorkflowTests(unittest.TestCase):
                                         version=version, dist_tag=outputs["dist_tag"])
                 self.assertEqual(release.returncode, 0, release.stdout + release.stderr)
                 self.assertTrue((workdir / "release-created").exists())
+
+    def test_stable_publish_rechecks_latest_under_release_lock(self):
+        for latest, allowed in [
+            ("1.9.9", True), ("1.10.1", False), ("2.0.0", False),
+            ("", False), ("unavailable", False), ("1.10.1-rc.1", False),
+        ]:
+            with self.subTest(latest=latest), tempfile.TemporaryDirectory() as temp:
+                workdir = Path(temp)
+                self.qualified_tarball(workdir)
+                result = self.run_step(self.publish, workdir, tag=2, version="1.10.0", latest=latest)
+                self.assertEqual(result.returncode == 0, allowed, result.stdout + result.stderr)
+                self.assertEqual((workdir / "publish-tag").exists(), allowed)
 
     @staticmethod
     def qualified_tarball(workdir):
