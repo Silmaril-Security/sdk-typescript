@@ -35,10 +35,10 @@ This SDK is distributed as an npm package.
 npm install @silmaril-security/sdk
 ```
 
-After version 1.1.1 is published to npm, pin it for reproducible installs:
+After version 1.2.0 is published to npm, pin it for reproducible installs:
 
 ```sh
-npm install @silmaril-security/sdk@1.1.1
+npm install @silmaril-security/sdk@1.2.0
 ```
 
 Requires Node 20 or later.
@@ -101,7 +101,9 @@ error. A successful fallback is remembered on the client instance, so later
 calls go straight to `/classify`. A call that sends custom outcomes never falls
 back: it always calls `/v2/classify` and throws `OutcomesCompatibilityError`
 when that answers 404 or 405, or 403 with API Gateway's missing-route answer;
-any other 403 is a `SilmarilApiError`. Results from `/classify` carry the same
+any other 403 is a `SilmarilApiError`. A call with decision review never falls
+back either, and throws `ReviewCompatibilityError` when `/v2/classify` answers
+403, 404, or 405. Results from `/classify` carry the same
 `action`, `source`, `outcome`, `governance`, and `modelId`, while `confidence`
 and `severity` are absent. A successful response without a `results` key is read
 the same way whichever path returned it, because an intermediary can route
@@ -161,13 +163,13 @@ console.log(`tool output: ${toolResult.action} ${toolResult.severity ?? ""}`);
 | `outcome` | string, absent | The predicted harm, on a model block that has one. |
 | `governance` | object, absent | The governance decision. |
 | `modelId` | string, absent | The identifier of the model release that classified the item, for provenance. |
-| `review` | `"standard"`, `"deep"`, absent | The review selection the server acknowledged. |
+| `review` | `"standard"`, `"deep"`, `"decision"`, absent | The review selection the server acknowledged. |
 | `mode` | `"shadow"`, `"warn"`, `"block"`, absent | The requested mode, or the mode a `/classify` fallback response reports. |
 
 `confidence` and `severity` describe the Firewall's assessment of the item and
 are set only when that assessment is the reason for the block. They are absent
-on an allow, on a block that came from a governance policy, and on a block the
-Firewall reached without that assessment.
+on an allow, on a block that came from a governance policy, under decision
+review, and on a block the Firewall reached without that assessment.
 
 A field the server reports as `null` is absent from the result. `source`,
 `confidence`, `severity`, `outcome`, and `modelId` are evidence: the SDK passes
@@ -181,14 +183,16 @@ threshold.
 
 ## Review Levels
 
-Review selection is available starting with TypeScript SDK 0.7.8. Deploy
-compatible Firewall support before using an explicit selection.
+Review selection is available starting with TypeScript SDK 0.7.8, and decision
+review starting with 1.2.0. Deploy compatible Firewall support before using an
+explicit selection.
 
 Omit `review` to inherit the selected tenant/surface AppConfig
 `threat_judge.enabled` value without
 adding a review field to the request. Set `review: "standard"` to disable the
-optional large-judge stage for that request, or `review: "deep"` to enable it
-with the server-owned judge configuration. A per-call selection takes
+optional large-judge stage for that request, `review: "deep"` to enable it
+with the server-owned judge configuration, or `review: "decision"` to have the
+decision model answer for every item with no judge. A per-call selection takes
 precedence over a client default.
 
 Deep review uses the existing second opinion on eligible Qwen threat candidates.
@@ -196,6 +200,16 @@ It requires an active Cascade runtime with a supported judge configured, even
 when its AppConfig default is `enabled: false`; unsupported selections return
 HTTP 400. Removing the judge configuration prevents deep requests. Standard
 review is valid without a configured judge, and review is independent of `mode`.
+
+Decision review needs a deployment on Classify contract 2.2.0 or later and no
+tenant setting. The decision model reads every item, including one the Flash
+recall gate would pass, and no judge runs, so results carry no `confidence` or
+`severity`. A call with decision review is only ever sent to `/v2/classify`,
+even after the client has fallen back to `/classify`. When `/v2/classify`
+answers it with 403, 404 or 405, the call throws `ReviewCompatibilityError`
+with no `acknowledgedReview`, because the deployment does not offer decision
+review. A deployment older than 2.2.0 refuses the level with HTTP 400, which
+throws `SilmarilApiError`.
 
 TypeScript:
 
@@ -206,6 +220,7 @@ const configured = new Firewall({
 }); // review omitted
 
 await configured.classify(userInput, { review: "standard" });
+await configured.classify(userInput, { review: "decision" });
 
 const deepByDefault = new Firewall({
   apiKey: process.env.SILMARIL_API_KEY!,
@@ -505,7 +520,7 @@ interface FirewallOptions {
   apiUrl: string;                                     // required
   timeoutMs?: number;                                 // default: 10000 ms, max 2147483647
   mode?: "shadow" | "warn" | "block";                // explicit local client default
-  review?: "standard" | "deep";                       // explicit client review default
+  review?: "standard" | "deep" | "decision";          // explicit client review default
   shadowMode?: boolean;                               // deprecated legacy mapping
   maxConcurrent?: number;                             // default: 32 classifications in flight beside the host flow
   maxQueued?: number;                                 // default: 64 unjoined background checks per conversation; maxConcurrent * maxQueued in total
@@ -689,7 +704,9 @@ identity and does not change enforcement behavior.
 - `ReviewCompatibilityError`: thrown when an explicit review selection is not
   acknowledged exactly by a successful backend response. That successful
   response is not retried; prior transient rate-limit responses may already
-  have been retried. Fail-open adapters propagate the compatibility error.
+  have been retried. It is also thrown when `/v2/classify` answers a call with
+  decision review with 403, 404 or 405, and then carries the API error as its
+  `cause`. Fail-open adapters propagate the compatibility error.
 
 - `OutcomesCompatibilityError`: thrown when a call sent custom outcomes and the
   deployment did not evaluate them or refused them. Fail-open adapters

@@ -68,11 +68,11 @@ export class ReviewCompatibilityError extends Error {
   readonly requestedReview: ReviewLevel;
   readonly acknowledgedReview: unknown;
 
-  constructor(requestedReview: ReviewLevel, acknowledgedReview: unknown) {
-    const detail = acknowledgedReview === undefined
-      ? "the response omitted its acknowledgement"
-      : "the response acknowledgement did not match";
-    super(`Silmaril review compatibility error: ${detail} for requested ${requestedReview} review`);
+  constructor(requestedReview: ReviewLevel, acknowledgedReview: unknown, options?: { cause?: unknown }) {
+    super(
+      `Silmaril review compatibility error: ${reviewMismatch(acknowledgedReview, options?.cause)} for requested ${requestedReview} review`,
+      options,
+    );
     this.name = "ReviewCompatibilityError";
     this.requestedReview = requestedReview;
     this.acknowledgedReview = acknowledgedReview;
@@ -84,6 +84,15 @@ export class ReviewCompatibilityError extends Error {
     });
     Object.setPrototypeOf(this, ReviewCompatibilityError.prototype);
   }
+}
+
+function reviewMismatch(acknowledgedReview: unknown, cause: unknown): string {
+  if (cause instanceof SilmarilApiError) {
+    return `the deployment does not offer it: version 2 of the classify API answered HTTP ${cause.status}`;
+  }
+  return acknowledgedReview === undefined
+    ? "the response omitted its acknowledgement"
+    : "the response acknowledgement did not match";
 }
 
 export function isReviewCompatibilityError(error: unknown): error is ReviewCompatibilityError {

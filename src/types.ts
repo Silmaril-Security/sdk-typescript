@@ -7,7 +7,7 @@ export type FirewallAction = "allow" | "block";
 export type Confidence = "very_low" | "low" | "medium" | "high" | "very_high";
 export type Severity = "minimal" | "low" | "moderate" | "high" | "critical";
 export type FirewallMode = "shadow" | "warn" | "block";
-export type ReviewLevel = "standard" | "deep";
+export type ReviewLevel = "standard" | "deep" | "decision";
 export type GovernanceAction = "allow" | "block";
 export type GovernanceResourceKind =
   | "agent"
