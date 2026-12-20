@@ -58,7 +58,8 @@ establish the published artifact's identity.
 - If `Publish qualified tarball to npm` failed or was interrupted, rerun failed
   jobs in the original run while its `typescript-dist` artifact is available.
   The publish job accepts a registry version only when its integrity matches
-  that tarball, so tagging can continue for the original commit.
+  that tarball. Tagging can continue for the original commit even after
+  `latest` advances, without republishing or changing the npm channel.
 - If the publish job succeeded, rerun the failed `Create tag` job from the original workflow
   run when GitHub still offers a rerun. It tags the original run's commit, then the GitHub release job runs.
 - If the original run is unavailable, first verify the published artifact's
