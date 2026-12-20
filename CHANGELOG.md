@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.2
+
+- Include the built-package tests and packing dry run in the README development checks.
+
 ## 1.1.1
 
 - Release the upstream stream reader after completion, failure or cancellation on early Node 20.
