@@ -187,6 +187,32 @@ jobs:
             exit 1
           fi
           tarball=${packages[0]}
+          tarball_integrity="sha512-$(openssl dgst -sha512 -binary "$tarball" | openssl base64 -A)"
+          lookup_error="$RUNNER_TEMP/npm-integrity-lookup.log"
+          check_publication() {
+            local registry_integrity
+            registry_integrity="$(npm view "@silmaril-security/sdk@$NPM_VERSION" dist.integrity \
+              --prefer-online --fetch-retries=0 --fetch-timeout=10000 2>"$lookup_error")" || return 1
+            if [[ "$registry_integrity" == "$tarball_integrity" ]]; then
+              echo "npm already has the qualified tarball for $NPM_VERSION."
+              exit 0
+            fi
+            if [[ -n "$registry_integrity" ]]; then
+              echo "::error::npm registry integrity differs from the qualified tarball for $NPM_VERSION."
+              exit "$publish_status"
+            fi
+            return 1
+          }
+
+          # A rerun can finish tagging a previously accepted upload even if
+          # latest has advanced. Only a missing version needs a new publish.
+          publish_status=1
+          if ! check_publication && ! grep -qw E404 "$lookup_error"; then
+            cat "$lookup_error" >&2
+            echo "::error::Could not establish whether npm already has $NPM_VERSION."
+            exit 1
+          fi
+
           # A queued push may start after a newer release. An explicit npm tag
           # can move backwards, so compare at publish time under the release lock.
           if [[ "$NPM_DIST_TAG" == latest ]]; then
@@ -211,21 +237,9 @@ jobs:
           fi
 
           # The registry can accept the bytes before the CLI reports success.
-          tarball_integrity="sha512-$(openssl dgst -sha512 -binary "$tarball" | openssl base64 -A)"
-          lookup_error="$RUNNER_TEMP/npm-integrity-lookup.log"
           for delay in 0 2 4 8 16; do
             if (( delay > 0 )); then sleep "$delay"; fi
-            if registry_integrity="$(npm view "@silmaril-security/sdk@$NPM_VERSION" dist.integrity \
-                --prefer-online --fetch-retries=0 --fetch-timeout=10000 2>"$lookup_error")"; then
-              if [[ "$registry_integrity" == "$tarball_integrity" ]]; then
-                echo "npm already has the qualified tarball for $NPM_VERSION."
-                exit 0
-              fi
-              if [[ -n "$registry_integrity" ]]; then
-                echo "::error::npm registry integrity differs from the qualified tarball for $NPM_VERSION."
-                exit "$publish_status"
-              fi
-            fi
+            check_publication || continue
           done
           cat "$lookup_error" >&2
           echo "::error::npm did not confirm publication of the qualified tarball for $NPM_VERSION after five lookups."
