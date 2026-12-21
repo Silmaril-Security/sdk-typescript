@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.4
+
+- Use repository URLs for the development and release notes links in the published README.
+
 ## 1.1.3
 
 - Update the development Vite dependency to 6.4.6.
