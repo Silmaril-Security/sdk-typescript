@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.3
+
+- Update the development Vite dependency to 6.4.6.
+
 ## 1.1.2
 
 - Include the built-package tests and packing dry run in the README development checks.
