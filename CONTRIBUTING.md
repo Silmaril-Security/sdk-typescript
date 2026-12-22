@@ -45,6 +45,9 @@ directory with `npm install --engine-strict <tarball>`, copy
 
 ## Release Notes
 
+Update the version in `package.json`, `package-lock.json`, and `SDK_VERSION` in
+`src/firewall.ts` together. Add the matching changelog entry in the same PR.
+
 The release workflow publishes the version in `package.json` from `main`. It
 publishes to npm before it pushes the release tag.
 

@@ -10,6 +10,19 @@ const outcome = (pending: Promise<unknown>): Promise<string> => Promise.race([
 ]);
 
 describe("PendingVerdicts", () => {
+  it("reserves conversation capacity for background work", async () => {
+    const queue = new PendingVerdicts(2, 1);
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const foreground = queue.submit(() => held, "same");
+    const first = queue.observe(async () => "first", "same");
+    const second = queue.observe(async () => "second", "same");
+    release();
+    await foreground;
+    await expect(first).resolves.toBe("first");
+    await expect(second).resolves.toBeUndefined();
+  });
+
   it.each(Array.from({ length: 12 }, (_, ticks) => ticks))(
     "stops a check aborted %i microtasks after its predecessor hands over the only slot",
     async (ticks) => {
