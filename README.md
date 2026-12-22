@@ -936,7 +936,8 @@ and a stream that already started is cancelled. Because the newest tool
 results are checked as the next call's input, they run beside that call too.
 
 In Shadow and Warn the middleware classifies in the background and reports
-each decision through `onClassify`, as `protect()` does. Set `failOpen: false`
+each decision through `onClassify`. Direct `protect()` calls do not provide
+this callback. Set `failOpen: false`
 to keep those checks inline so classification errors reach the caller.
 
 ### Vercel AI SDK 7
@@ -1302,7 +1303,8 @@ npm pack --dry-run
 
 ## Publishing
 
-Update the package version and changelog in a pull request. The
+Update the version in `package.json`, `package-lock.json`, and `SDK_VERSION` in
+`src/firewall.ts` together. Add the matching changelog entry in the same PR. The
 [release workflow](https://github.com/Silmaril-Security/sdk-typescript/actions/workflows/release.yml)
 builds and publishes from `main` and creates the matching Git tag. See
 [release notes for maintainers](https://github.com/Silmaril-Security/sdk-typescript/blob/main/CONTRIBUTING.md#release-notes) for recovery

@@ -55,7 +55,7 @@ import type {
   Severity,
 } from "./types.js";
 
-export const SDK_VERSION = "1.1.4";
+export const SDK_VERSION = "1.1.5";
 export const DEFAULT_TIMEOUT_MS = 10_000;
 const VERSION_1_PATH = "/classify";
 const VERSION_2_PATH = "/v2/classify";
@@ -622,12 +622,12 @@ function isAbortLikeError(error: unknown): boolean {
 }
 
 /**
- * Reads a decoded body under an attempt signal. Native fetch can reject a body
- * read that the signal cancelled with a generic `AbortError`, which would drop
+ * Runs fetch or a body read under an attempt signal. Native fetch can reject
+ * either operation with a generic `AbortError`, which would drop
  * the caller's abort reason or the timeout reason. Only abort-caused failures
  * are rewritten; decode and transport errors are surfaced unchanged.
  */
-async function readBodyUnderSignal<T>(read: () => Promise<T>, signal: AbortSignal): Promise<T> {
+async function underAttemptSignal<T>(read: () => Promise<T>, signal: AbortSignal): Promise<T> {
   try {
     return await read();
   } catch (error) {
@@ -1114,13 +1114,16 @@ export class Firewall {
       callerSignal?.throwIfAborted();
       const attemptSignal = createAttemptSignal(this.timeoutMs, callerSignal);
       try {
-        const response = await fetch(url, {
-          method: "POST",
-          headers: this.headers,
-          body,
-          redirect: "error",
-          signal: attemptSignal.signal,
-        });
+        const response = await underAttemptSignal(
+          () => fetch(url, {
+            method: "POST",
+            headers: this.headers,
+            body,
+            redirect: "error",
+            signal: attemptSignal.signal,
+          }),
+          attemptSignal.signal,
+        );
         if (response.status !== 429 || attempt === maxRetries) {
           if (!response.ok) {
             const errorBody = await readCappedErrorBody(response, attemptSignal.signal);
@@ -1132,7 +1135,7 @@ export class Firewall {
               body: errorBody,
             });
           }
-          return await readBodyUnderSignal<unknown>(
+          return await underAttemptSignal<unknown>(
             () => response.json(),
             attemptSignal.signal,
           );

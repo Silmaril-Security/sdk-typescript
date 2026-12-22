@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.5
+
+- Keep foreground work out of the per-conversation background queue limit.
+- Preserve caller cancellation reasons when fetch reports a generic abort. Clarify middleware callbacks and version updates.
+
 ## 1.1.4
 
 - Use repository URLs for the development and release notes links in the published README.

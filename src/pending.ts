@@ -81,8 +81,22 @@ export class PendingVerdicts {
       return Promise.resolve(undefined);
     }
     this.background++;
+    if (conversation !== undefined) {
+      this.depths.set(conversation, (this.depths.get(conversation) ?? 0) + 1);
+    }
     const pending = this.start(() => retryLimit.run(BACKGROUND_RETRIES, call), conversation, undefined);
-    const release = (): void => { this.background--; };
+    const release = (): void => {
+      this.background--;
+      if (conversation === undefined) {
+        return;
+      }
+      const depth = (this.depths.get(conversation) ?? 1) - 1;
+      if (depth > 0) {
+        this.depths.set(conversation, depth);
+      } else {
+        this.depths.delete(conversation);
+      }
+    };
     pending.then(release, release);
     return pending.catch((error: unknown) => {
       reportBackground("background classification failed", error);
@@ -135,7 +149,6 @@ export class PendingVerdicts {
       // A cancelled classification settles early, so its successors wait for its predecessor too.
       const gate = Promise.allSettled([previous, pending]).then(() => undefined);
       this.gates.set(conversation, gate);
-      this.depths.set(conversation, (this.depths.get(conversation) ?? 0) + 1);
       void gate.then(() => {
         if (this.gates.get(conversation) === gate) {
           this.gates.delete(conversation);
@@ -144,15 +157,6 @@ export class PendingVerdicts {
     }
     const finish = (): void => {
       this.outstanding.delete(pending);
-      if (conversation === undefined) {
-        return;
-      }
-      const depth = (this.depths.get(conversation) ?? 1) - 1;
-      if (depth > 0) {
-        this.depths.set(conversation, depth);
-      } else {
-        this.depths.delete(conversation);
-      }
     };
     pending.then(finish, finish);
     return pending;
