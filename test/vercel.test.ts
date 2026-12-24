@@ -425,6 +425,28 @@ describe("Vercel middleware — auto tool detection", () => {
 });
 
 describe("Vercel middleware — onClassify callback", () => {
+  it.each(["reject", "pending"])("does not wait for an async observer (%s)", async (mode) => {
+    const { firewall } = makeFirewall([{ action: "block" }]);
+    const reason = new Error("observer failed");
+    const onClassify = vi.fn(() => mode === "reject"
+      ? Promise.reject(reason)
+      : new Promise<void>(() => undefined));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const doGenerate = vi.fn(async () => ({ text: "ok" }));
+    try {
+      await expect(createMiddleware(firewall, { onClassify }).wrapGenerate({
+        params: { prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }] },
+        doGenerate,
+      })).rejects.toBeInstanceOf(PromptBlockedException);
+      expect(onClassify).toHaveBeenCalledOnce();
+      expect(doGenerate).not.toHaveBeenCalled();
+      if (mode === "reject") expect(warn).toHaveBeenCalledWith(expect.any(String), reason);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+
   it("fires for every classify call with correct event fields", async () => {
     const { firewall } = makeFirewall([
       { action: "block" },

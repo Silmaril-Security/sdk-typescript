@@ -41,6 +41,18 @@ function reconstructToolMessages(messages: readonly ToolMessage[]): ToolMessage[
 }
 
 describe("Deep Agents middleware", () => {
+  it.each(["reject", "pending"])("does not wait for an async observer (%s)", async (mode) => {
+    const { firewall } = firewallWithDecisions();
+    const onClassify = vi.fn(() => mode === "reject"
+      ? Promise.reject(new Error("observer failed"))
+      : new Promise<void>(() => undefined));
+    const middleware = createDeepAgentsMiddleware(firewall, { onClassify });
+    const message = await deniedToolMessage(middleware, "call-1");
+    expect(message.content).toBe(SAFE_TOOL_MESSAGE);
+    expect(onClassify).toHaveBeenCalledOnce();
+  });
+
+
   it("blocks a tool call before execution and preserves its ID", async () => {
     const { firewall, calls } = firewallWithDecisions();
     const middleware = createDeepAgentsMiddleware(firewall);

@@ -35,10 +35,10 @@ This SDK is distributed as an npm package.
 npm install @silmaril-security/sdk
 ```
 
-After version 1.1.5 is published to npm, pin it for reproducible installs:
+After version 1.1.6 is published to npm, pin it for reproducible installs:
 
 ```sh
-npm install @silmaril-security/sdk@1.1.5
+npm install @silmaril-security/sdk@1.1.6
 ```
 
 Requires Node 20 or later.
@@ -507,6 +507,7 @@ interface FirewallOptions {
   mode?: "shadow" | "warn" | "block";                // explicit local client default
   review?: "standard" | "deep";                       // explicit client review default
   shadowMode?: boolean;                               // deprecated legacy mapping
+  outcomes?: Outcomes<any>;                          // default outcome rules and handlers
   maxConcurrent?: number;                             // default: 32 classifications in flight beside the host flow
   maxQueued?: number;                                 // default: 64 unjoined background checks per conversation; maxConcurrent * maxQueued in total
 }
