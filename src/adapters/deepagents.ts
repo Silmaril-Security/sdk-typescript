@@ -385,7 +385,7 @@ export function createDeepAgentsMiddleware(firewall: Firewall, middlewareOptions
     const blocked = result.action !== "allow";
     if (options.onClassify) {
       try {
-        options.onClassify({ hook, ...(toolName === undefined ? {} : { toolName }), text, result, blocked, mode, shadowMode: mode === "shadow" });
+        void Promise.resolve(options.onClassify({ hook, ...(toolName === undefined ? {} : { toolName }), text, result, blocked, mode, shadowMode: mode === "shadow" })).catch(() => undefined);
       } catch {
         // Observation callbacks do not change enforcement.
       }

@@ -183,7 +183,9 @@ async function buildLangChainHandler(
       return;
     }
     try {
-      onClassify(event);
+      void Promise.resolve(onClassify(event)).catch((err: unknown) => {
+        logger("onClassify callback threw", err);
+      });
     } catch (err) {
       logger("onClassify callback threw", err);
     }

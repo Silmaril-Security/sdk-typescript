@@ -539,12 +539,13 @@ describe("LangChain adapter — shadow mode", () => {
     expect(events).toEqual([{ blocked: false, shadowMode: true }]);
   });
 
-  it("onClassify callback that throws is swallowed and does not affect enforcement", async () => {
+  it.each(["throw", "reject"])("onClassify failure (%s) does not affect enforcement", async (failure) => {
     const loggerCalls: Array<{ message: string }> = [];
     const { firewall } = makeShadowFirewall([{ action: "block" }], false);
     const handler = (await createLangChainHandler(firewall, {
       logger: (message) => loggerCalls.push({ message }),
       onClassify: () => {
+        if (failure === "reject") return Promise.reject(new Error("callback boom"));
         throw new Error("callback boom");
       },
     })) as unknown as {

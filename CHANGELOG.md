@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.6
+
+- Handle rejected promises from middleware, LangChain and Deep Agents classification observers without delaying enforcement.
+
 ## 1.1.5
 
 - Keep foreground work out of the per-conversation background queue limit.
