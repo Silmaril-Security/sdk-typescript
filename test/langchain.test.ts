@@ -539,6 +539,16 @@ describe("LangChain adapter — shadow mode", () => {
     expect(events).toEqual([{ blocked: false, shadowMode: true }]);
   });
 
+  it("does not wait for an async observer (pending)", async () => {
+    const { firewall } = makeShadowFirewall([{ action: "block" }], false);
+    const onClassify = vi.fn(() => new Promise<void>(() => undefined));
+    const handler = await createLangChainHandler(firewall, { onClassify });
+    await expect(handler.handleLLMStart?.({} as never, ["hello"], "r")).rejects.toBeInstanceOf(
+      PromptBlockedException,
+    );
+    expect(onClassify).toHaveBeenCalledOnce();
+  });
+
   it.each(["throw", "reject"])("onClassify failure (%s) does not affect enforcement", async (failure) => {
     const loggerCalls: Array<{ message: string }> = [];
     const { firewall } = makeShadowFirewall([{ action: "block" }], false);
