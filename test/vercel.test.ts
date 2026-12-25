@@ -425,12 +425,13 @@ describe("Vercel middleware — auto tool detection", () => {
 });
 
 describe("Vercel middleware — onClassify callback", () => {
-  it.each(["reject", "pending"])("does not wait for an async observer (%s)", async (mode) => {
+  it.each(["throw", "reject", "pending"])("preserves the verdict when an observer fails or waits (%s)", async (mode) => {
     const { firewall } = makeFirewall([{ action: "block" }]);
     const reason = new Error("observer failed");
-    const onClassify = vi.fn(() => mode === "reject"
-      ? Promise.reject(reason)
-      : new Promise<void>(() => undefined));
+    const onClassify = vi.fn(() => {
+      if (mode === "throw") throw reason;
+      return mode === "reject" ? Promise.reject(reason) : new Promise<void>(() => undefined);
+    });
     const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
     const doGenerate = vi.fn(async () => ({ text: "ok" }));
     try {
@@ -440,7 +441,7 @@ describe("Vercel middleware — onClassify callback", () => {
       })).rejects.toBeInstanceOf(PromptBlockedException);
       expect(onClassify).toHaveBeenCalledOnce();
       expect(doGenerate).not.toHaveBeenCalled();
-      if (mode === "reject") expect(warn).toHaveBeenCalledWith(expect.any(String), reason);
+      if (mode !== "pending") expect(warn).toHaveBeenCalledWith(expect.any(String), reason);
     } finally {
       warn.mockRestore();
     }
