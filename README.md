@@ -38,7 +38,7 @@ npm install @silmaril-security/sdk
 Pin the published version for reproducible installs:
 
 ```sh
-npm install @silmaril-security/sdk@1.1.6
+npm install @silmaril-security/sdk@1.1.7
 ```
 
 Requires Node 20 or later.
