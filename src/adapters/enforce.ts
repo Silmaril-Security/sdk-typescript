@@ -45,15 +45,19 @@ export function createEnforcer(firewall: Firewall, options: MiddlewareOptions, p
   const notify = (result: BlockResult, check: Check): void => {
     const mode = plan.mode ?? result.mode ?? "block";
     if (!options.onClassify) return;
-    void Promise.resolve(options.onClassify({
-      hook: check.hook,
-      ...identity(check),
-      text: check.text,
-      result,
-      blocked: result.action !== "allow",
-      mode,
-      shadowMode: mode === "shadow",
-    })).catch((error: unknown) => reportBackground("onClassify callback threw", error));
+    try {
+      void Promise.resolve(options.onClassify({
+        hook: check.hook,
+        ...identity(check),
+        text: check.text,
+        result,
+        blocked: result.action !== "allow",
+        mode,
+        shadowMode: mode === "shadow",
+      })).catch((error: unknown) => reportBackground("onClassify callback threw", error));
+    } catch (error) {
+      reportBackground("onClassify callback threw", error);
+    }
   };
 
   const one = async <T>(
