@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.8
+
+- Keep the typed Vercel middleware error when onBlocked throws or rejects. Clarify when streaming waits for an output verdict.
+
 ## 1.1.7
 
 - Report synchronous observer errors with the same background warning used for rejected promises. Keep the existing notification timing and preserve the middleware result.

@@ -452,7 +452,8 @@ an input handler aborts the model call that was started beside the check.
 The Vercel AI SDK 5 and 6 middleware holds a streamed turn from its first
 content part (any part but `stream-start`, response metadata, `finish` and
 `error`) until the model's stream ends and the turn's text has a verdict, only
-in Block mode, and only when a rule applies to `llm_output`; otherwise the turn
+when the mode is Block or unspecified and a rule applies to `llm_output`.
+Otherwise the turn
 passes through as it arrives. Raw chunks are held with the content, and a block
 or a reply drops them. So a block or a reply never leaves a text, reasoning or
 tool-input block started without its end. A turn with tool calls and no text
@@ -926,10 +927,10 @@ and 6 return; releases before 0.10.0 read only the legacy `text` and
 Infrastructure errors and blocking decisions are fail-closed by default and
 bubble up to the caller.
 
-With streaming, output is classified in the stream's `flush` after all deltas
-have been emitted, so blocking is advisory: the consumer has already seen the
-text by the time an error part is enqueued. Use non-streaming generation if
-you need to block before the caller observes output.
+With Vercel AI SDK 5 and 6, the middleware classifies streamed text at the
+end of the turn. If the mode is Block or unspecified and a rule applies to
+`llm_output`, it holds the content until that check finishes. Otherwise deltas
+reach the consumer as they arrive and a later error cannot retract them.
 
 Set `parallel: true` to run the input check beside the model call. The result,
 or the stream, is withheld until that verdict arrives. A blocked input throws,

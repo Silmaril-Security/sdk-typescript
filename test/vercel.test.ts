@@ -202,6 +202,28 @@ describe("Vercel middleware — wrapGenerate", () => {
     expect(calls).toHaveLength(0);
   });
 
+  it.each(["throw", "reject", "pending"])("preserves the typed error when onBlocked fails or waits (%s)", async (mode) => {
+    const { firewall } = makeFirewall([{ action: "block" }]);
+    const reason = new Error("observer failed");
+    const onBlocked = vi.fn(() => {
+      if (mode === "throw") throw reason;
+      return mode === "reject" ? Promise.reject(reason) : new Promise<void>(() => undefined);
+    });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const doGenerate = vi.fn(async () => ({ text: "ok" }));
+    try {
+      await expect(createMiddleware(firewall, { onBlocked }).wrapGenerate({
+        params: { prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }] },
+        doGenerate,
+      })).rejects.toBeInstanceOf(PromptBlockedException);
+      expect(onBlocked).toHaveBeenCalledOnce();
+      expect(doGenerate).not.toHaveBeenCalled();
+      if (mode !== "pending") expect(warn).toHaveBeenCalledWith(expect.any(String), reason);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it("onBlocked callback fires before the exception propagates", async () => {
     const { firewall } = makeFirewall([{ action: "block" }]);
     const onBlocked = vi.fn();

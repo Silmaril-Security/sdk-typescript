@@ -107,7 +107,15 @@ export function createEnforcer(firewall: Firewall, options: MiddlewareOptions, p
           ...identity(check),
           result,
         });
-        options.onBlocked?.(error);
+        if (options.onBlocked) {
+          try {
+            void Promise.resolve(options.onBlocked(error)).catch(
+              (cause: unknown) => reportBackground("onBlocked callback threw", cause),
+            );
+          } catch (cause) {
+            reportBackground("onBlocked callback threw", cause);
+          }
+        }
         throw error;
       },
       respond: (content: unknown) => {
