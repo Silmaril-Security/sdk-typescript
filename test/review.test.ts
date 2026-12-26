@@ -160,25 +160,70 @@ describe("review selection", () => {
     expect(firewall.review).toBe("standard");
   });
 
+  it("sends decision review from the client default or the call and returns its acknowledgement", async () => {
+    const calls = mockFetch([
+      { status: 200, body: single("decision") },
+      { status: 200, body: { review: "decision", results: [allowed(), allowed()] } },
+      { status: 200, body: single("decision") },
+    ]);
+    const byDefault = new Firewall({
+      apiKey: "sk-test",
+      apiUrl: TEST_API_URL,
+      review: "decision",
+    });
+    const perCall = new Firewall({ apiKey: "sk-test", apiUrl: TEST_API_URL });
+
+    await expect(byDefault.classify("inherited")).resolves.toMatchObject({ review: "decision" });
+    await expect(byDefault.classifyBatch(["first", "second"])).resolves.toEqual([
+      { action: "allow", review: "decision" },
+      { action: "allow", review: "decision" },
+    ]);
+    await expect(perCall.classify("overridden", { review: "decision" }))
+      .resolves.toMatchObject({ review: "decision" });
+
+    expect(calls.map((call) => call.body.review)).toEqual(["decision", "decision", "decision"]);
+    expect(byDefault.review).toBe("decision");
+  });
+
+  it.each([
+    ["missing", undefined],
+    ["mismatched", "deep"],
+  ])("rejects a %s acknowledgement of decision review", async (_case, acknowledgement) => {
+    mockFetch([{
+      status: 200,
+      body: {
+        ...single(),
+        ...(acknowledgement === undefined ? {} : { review: acknowledgement }),
+      },
+    }]);
+    const firewall = new Firewall({ apiKey: "sk-test", apiUrl: TEST_API_URL });
+
+    await expect(firewall.classify("x", { review: "decision" })).rejects.toMatchObject({
+      name: "ReviewCompatibilityError",
+      requestedReview: "decision",
+      acknowledgedReview: acknowledgement,
+    });
+  });
+
   it("rejects null and invalid runtime review values before sending", async () => {
     const fetchMock = vi.fn();
     globalThis.fetch = fetchMock as typeof fetch;
-    const invalid = [null, "Deep", " deep", "", 1, true, {}];
+    const invalid = [null, "Deep", " deep", "Decision", "decision ", "", 1, true, {}];
 
     for (const review of invalid) {
       expect(() => new Firewall({
         apiKey: "sk-test",
         apiUrl: TEST_API_URL,
         review,
-      } as never)).toThrow(/review must be standard or deep/);
+      } as never)).toThrow(/review must be standard, deep, or decision/);
     }
 
     const firewall = new Firewall({ apiKey: "sk-test", apiUrl: TEST_API_URL });
     for (const review of invalid) {
       await expect(firewall.classify("x", { review } as never))
-        .rejects.toThrow(/review must be standard or deep/);
+        .rejects.toThrow(/review must be standard, deep, or decision/);
       await expect(firewall.classifyBatch(["x"], { review } as never))
-        .rejects.toThrow(/review must be standard or deep/);
+        .rejects.toThrow(/review must be standard, deep, or decision/);
     }
     expect(fetchMock).not.toHaveBeenCalled();
   });

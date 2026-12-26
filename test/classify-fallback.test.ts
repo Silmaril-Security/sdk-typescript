@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   Firewall,
   FirewallBlockedException,
+  OutcomesCompatibilityError,
   ReviewCompatibilityError,
   SilmarilApiError,
   type BlockResult,
@@ -411,6 +412,106 @@ describe.each(METHODS)("version 1 fallback through $method", ({ classify, versio
     await expect(classify(firewall())).rejects.toThrow(
       "response mode must be shadow, warn, or block",
     );
+  });
+});
+
+describe.each(METHODS)("decision review through $method", ({ classify, version1 }) => {
+  it.each([403, 404, 405])("reports %d as a review compatibility error without calling /classify", async (status) => {
+    const calls = runtime({ status, body: { message: "Missing Authentication Token" } });
+
+    const error = await classify(firewall(), { review: "decision" }).catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(ReviewCompatibilityError);
+    expect(error).toMatchObject({
+      requestedReview: "decision",
+      acknowledgedReview: undefined,
+      cause: { name: "SilmarilApiError", status },
+    });
+    expect((error as Error).message).toContain(`does not offer it: version 2 of the classify API answered HTTP ${status}`);
+    expect(calls.map((call) => call.url)).toEqual([VERSION_2_URL]);
+  });
+
+  it.each([400, 401, 422, 500])("reports %d as the API error it is", async (status) => {
+    const calls = runtime({ status, body: { detail: "review must be exactly 'standard' or 'deep'" } });
+
+    await expect(classify(firewall(), { review: "decision" })).rejects.toMatchObject({
+      name: "SilmarilApiError",
+      status,
+    });
+    expect(calls.map((call) => call.url)).toEqual([VERSION_2_URL]);
+  });
+
+  it("calls /v2/classify although the client remembers a fallback", async () => {
+    const calls = runtime(
+      { status: 404, body: {} },
+      { status: 200, body: version1(VERSION_1_ALLOW) },
+      { status: 200, body: { ...decisions(allowed()), review: "decision" } },
+      { status: 404, body: {} },
+      { status: 200, body: version1(VERSION_1_ALLOW) },
+    );
+    const fw = firewall();
+
+    await classify(fw);
+    await expect(classify(fw, { review: "decision" })).resolves.toEqual({ action: "allow", review: "decision" });
+    await expect(classify(fw, { review: "decision" })).rejects.toBeInstanceOf(ReviewCompatibilityError);
+    await expect(classify(fw)).resolves.toEqual({ action: "allow" });
+    expect(calls.map((call) => call.url)).toEqual([
+      VERSION_2_URL,
+      VERSION_1_URL,
+      VERSION_2_URL,
+      VERSION_2_URL,
+      VERSION_1_URL,
+    ]);
+  });
+
+  it("leaves the fallback to standard, deep and omitted review", async () => {
+    const calls = runtime(
+      { status: 404, body: {} },
+      { status: 404, body: {} },
+      { status: 200, body: { ...(version1(VERSION_1_ALLOW) as object), review: "deep" } },
+      { status: 200, body: { ...(version1(VERSION_1_ALLOW) as object), review: "standard" } },
+      { status: 200, body: version1(VERSION_1_ALLOW) },
+    );
+    const fw = firewall();
+
+    await expect(classify(fw, { review: "decision" })).rejects.toBeInstanceOf(ReviewCompatibilityError);
+    await expect(classify(fw, { review: "deep" })).resolves.toEqual({ action: "allow", review: "deep" });
+    await expect(classify(fw, { review: "standard" })).resolves.toEqual({ action: "allow", review: "standard" });
+    await expect(classify(fw)).resolves.toEqual({ action: "allow" });
+    expect(calls.map((call) => call.url)).toEqual([
+      VERSION_2_URL,
+      VERSION_2_URL,
+      VERSION_1_URL,
+      VERSION_1_URL,
+      VERSION_1_URL,
+    ]);
+  });
+});
+
+describe("decision review with custom outcomes", () => {
+  const options = { review: "decision", outcomes: { scraping: "Bulk harvesting of pricing pages." } } as const;
+
+  it.each([
+    { status: 404, body: {} },
+    { status: 405, body: {} },
+    { status: 403, body: { message: "Missing Authentication Token" } },
+    { status: 422, body: { detail: 'outcome slug "scraping" was refused by prompt screening' } },
+  ])("keeps the custom outcomes error for $status", async (reply) => {
+    const calls = runtime(reply);
+
+    await expect(firewall().classify("event", options)).rejects.toBeInstanceOf(OutcomesCompatibilityError);
+    expect(calls.map((call) => call.url)).toEqual([VERSION_2_URL]);
+  });
+
+  it("reports any other 403 as a review compatibility error", async () => {
+    const calls = runtime({ status: 403, body: { message: "Forbidden" } });
+
+    await expect(firewall().classify("event", options)).rejects.toMatchObject({
+      name: "ReviewCompatibilityError",
+      requestedReview: "decision",
+      cause: { status: 403 },
+    });
+    expect(calls.map((call) => call.url)).toEqual([VERSION_2_URL]);
   });
 });
 
