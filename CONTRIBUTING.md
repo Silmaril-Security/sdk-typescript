@@ -45,6 +45,9 @@ directory with `npm install --engine-strict <tarball>`, copy
 
 ## Release Notes
 
+Update the version in `package.json`, `package-lock.json`, and `SDK_VERSION` in
+`src/firewall.ts` together. Add the matching changelog entry in the same PR.
+
 The release workflow publishes the version in `package.json` from `main`. It
 publishes to npm before it pushes the release tag.
 
@@ -58,7 +61,8 @@ establish the published artifact's identity.
 - If `Publish qualified tarball to npm` failed or was interrupted, rerun failed
   jobs in the original run while its `typescript-dist` artifact is available.
   The publish job accepts a registry version only when its integrity matches
-  that tarball, so tagging can continue for the original commit.
+  that tarball. Tagging can continue for the original commit even after
+  `latest` advances, without republishing or changing the npm channel.
 - If the publish job succeeded, rerun the failed `Create tag` job from the original workflow
   run when GitHub still offers a rerun. It tags the original run's commit, then the GitHub release job runs.
 - If the original run is unavailable, first verify the published artifact's

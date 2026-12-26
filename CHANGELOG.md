@@ -12,6 +12,35 @@
   custom outcomes rules first.
 - Vendor Classify contract 2.2.0.
 
+## 1.1.8
+
+- Keep the typed Vercel middleware error when onBlocked throws or rejects. Clarify when streaming waits for an output verdict.
+
+## 1.1.7
+
+- Report synchronous observer errors with the same background warning used for rejected promises. Keep the existing notification timing and preserve the middleware result.
+
+## 1.1.6
+
+- Handle rejected promises from middleware, LangChain and Deep Agents classification observers without delaying enforcement.
+
+## 1.1.5
+
+- Keep foreground work out of the per-conversation background queue limit.
+- Preserve caller cancellation reasons when fetch reports a generic abort. Clarify middleware callbacks and version updates.
+
+## 1.1.4
+
+- Use repository URLs for the development and release notes links in the published README.
+
+## 1.1.3
+
+- Update the development Vite dependency to 6.4.6.
+
+## 1.1.2
+
+- Include the built-package tests and packing dry run in the README development checks.
+
 ## 1.1.1
 
 - Release the upstream stream reader after completion, failure or cancellation on early Node 20.

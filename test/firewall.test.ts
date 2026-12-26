@@ -1484,6 +1484,16 @@ describe("Firewall — cancellation", () => {
     expect(calls).toHaveLength(0);
   });
 
+  it.each([false, 0, "", null])("restores %j when fetch substitutes AbortError", async (reason) => {
+    const controller = new AbortController();
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      controller.abort(reason);
+      throw new DOMException("Aborted", "AbortError");
+    }));
+    const fw = new Firewall({ apiKey: "sk-test", apiUrl: TEST_API_URL });
+    await expect(fw.classify("x", { signal: controller.signal })).rejects.toBe(reason);
+  });
+
   it("aborts an in-flight fetch with the caller reason", async () => {
     const { calls } = controlledFetch();
     const fw = new Firewall({ apiKey: "sk-test", apiUrl: TEST_API_URL });

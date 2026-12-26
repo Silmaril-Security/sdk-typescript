@@ -23,11 +23,24 @@ node() {
 }
 sleep() { :; }
 npm() {
+  if [[ "$*" == "view @silmaril-security/sdk dist-tags.latest --prefer-online" ]]; then
+    [[ "$NPM_DIST_TAG" == latest ]] || return 99
+    [[ "$LATEST" != unavailable ]] || return 3
+    echo "$LATEST"
+    return 0
+  fi
   if [[ "$*" == "publish ./dist-package/sdk.tgz --access public --tag $NPM_DIST_TAG" ]]; then
     printf '%s\n' "$NPM_DIST_TAG" > "$RUNNER_TEMP/publish-tag"
     return "$PUBLISH_STATUS"
   fi
   if [[ "$*" == "view @silmaril-security/sdk@$NPM_VERSION dist.integrity --prefer-online --fetch-retries=0 --fetch-timeout=10000" ]]; then
+    if [[ ! -e "$RUNNER_TEMP/publish-tag" ]]; then
+      case "$EXISTING_INTEGRITY" in
+        missing) echo E404 >&2; return 1 ;;
+        unavailable) echo E503 >&2; return 1 ;;
+        *) echo "$EXISTING_INTEGRITY"; return 0 ;;
+      esac
+    fi
     local attempt=1
     if [[ -f "$RUNNER_TEMP/lookup-attempt" ]]; then
       attempt=$(( $(cat "$RUNNER_TEMP/lookup-attempt") + 1 ))
@@ -70,7 +83,8 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.release = next(step["run"] for step in jobs["github_release"]["steps"] if "run" in step)
 
     def run_step(self, step, workdir, *, tag, registry=200, release=200, version="1.2.3",
-                 dist_tag="latest", publish_status=0, integrity="", lookup_failures=0):
+                 dist_tag="latest", publish_status=0, integrity="", lookup_failures=0, latest="1.2.2",
+                 existing_integrity="missing"):
         env = {
             **os.environ,
             "GITHUB_OUTPUT": str(workdir / "output"),
@@ -79,6 +93,8 @@ class ReleaseWorkflowTests(unittest.TestCase):
             "TAG": f"v{version}",
             "NPM_DIST_TAG": dist_tag,
             "NPM_VERSION": version,
+            "LATEST": latest,
+            "EXISTING_INTEGRITY": existing_integrity,
             "PUBLISH_STATUS": str(publish_status),
             "REGISTRY_INTEGRITY": integrity,
             "LOOKUP_FAILURES": str(lookup_failures),
@@ -135,6 +151,18 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 self.assertEqual(release.returncode, 0, release.stdout + release.stderr)
                 self.assertTrue((workdir / "release-created").exists())
 
+    def test_stable_publish_rechecks_latest_under_release_lock(self):
+        for latest, allowed in [
+            ("1.9.9", True), ("1.10.1", False), ("2.0.0", False),
+            ("", False), ("unavailable", False), ("1.10.1-rc.1", False),
+        ]:
+            with self.subTest(latest=latest), tempfile.TemporaryDirectory() as temp:
+                workdir = Path(temp)
+                self.qualified_tarball(workdir)
+                result = self.run_step(self.publish, workdir, tag=2, version="1.10.0", latest=latest)
+                self.assertEqual(result.returncode == 0, allowed, result.stdout + result.stderr)
+                self.assertEqual((workdir / "publish-tag").exists(), allowed)
+
     @staticmethod
     def qualified_tarball(workdir):
         package = workdir / "dist-package" / "sdk.tgz"
@@ -143,6 +171,24 @@ class ReleaseWorkflowTests(unittest.TestCase):
         package.write_bytes(content)
         checksum = base64.b64encode(hashlib.sha512(content).digest()).decode("ascii")
         return f"sha512-{checksum}"
+
+    def test_rerun_recovers_the_exact_upload_without_moving_latest(self):
+        for latest in ("1.2.4", "unavailable"):
+            with self.subTest(latest=latest), tempfile.TemporaryDirectory() as temp:
+                workdir = Path(temp)
+                exact = self.qualified_tarball(workdir)
+                result = self.run_step(self.publish, workdir, tag=2, latest=latest, existing_integrity=exact)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertFalse((workdir / "publish-tag").exists())
+
+    def test_unconfirmed_registry_state_does_not_start_a_publish(self):
+        for integrity in ("sha512-other", "unavailable", ""):
+            with self.subTest(integrity=integrity), tempfile.TemporaryDirectory() as temp:
+                workdir = Path(temp)
+                self.qualified_tarball(workdir)
+                result = self.run_step(self.publish, workdir, tag=2, existing_integrity=integrity)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse((workdir / "publish-tag").exists())
 
     def test_failed_publish_accepts_only_the_qualified_tarball(self):
         for registry_artifact in ("exact", "different", "missing"):

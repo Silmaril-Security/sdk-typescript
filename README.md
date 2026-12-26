@@ -467,7 +467,8 @@ an input handler aborts the model call that was started beside the check.
 The Vercel AI SDK 5 and 6 middleware holds a streamed turn from its first
 content part (any part but `stream-start`, response metadata, `finish` and
 `error`) until the model's stream ends and the turn's text has a verdict, only
-in Block mode, and only when a rule applies to `llm_output`; otherwise the turn
+when the mode is Block or unspecified and a rule applies to `llm_output`.
+Otherwise the turn
 passes through as it arrives. Raw chunks are held with the content, and a block
 or a reply drops them. So a block or a reply never leaves a text, reasoning or
 tool-input block started without its end. A turn with tool calls and no text
@@ -522,6 +523,7 @@ interface FirewallOptions {
   mode?: "shadow" | "warn" | "block";                // explicit local client default
   review?: "standard" | "deep" | "decision";          // explicit client review default
   shadowMode?: boolean;                               // deprecated legacy mapping
+  outcomes?: Outcomes<any>;                          // default outcome rules and handlers
   maxConcurrent?: number;                             // default: 32 classifications in flight beside the host flow
   maxQueued?: number;                                 // default: 64 unjoined background checks per conversation; maxConcurrent * maxQueued in total
 }
@@ -942,10 +944,10 @@ and 6 return; releases before 0.10.0 read only the legacy `text` and
 Infrastructure errors and blocking decisions are fail-closed by default and
 bubble up to the caller.
 
-With streaming, output is classified in the stream's `flush` after all deltas
-have been emitted, so blocking is advisory: the consumer has already seen the
-text by the time an error part is enqueued. Use non-streaming generation if
-you need to block before the caller observes output.
+With Vercel AI SDK 5 and 6, the middleware classifies streamed text at the
+end of the turn. If the mode is Block or unspecified and a rule applies to
+`llm_output`, it holds the content until that check finishes. Otherwise deltas
+reach the consumer as they arrive and a later error cannot retract them.
 
 Set `parallel: true` to run the input check beside the model call. The result,
 or the stream, is withheld until that verdict arrives. A blocked input throws,
@@ -953,7 +955,8 @@ and a stream that already started is cancelled. Because the newest tool
 results are checked as the next call's input, they run beside that call too.
 
 In Shadow and Warn the middleware classifies in the background and reports
-each decision through `onClassify`, as `protect()` does. Set `failOpen: false`
+each decision through `onClassify`. Direct `protect()` calls do not provide
+this callback. Set `failOpen: false`
 to keep those checks inline so classification errors reach the caller.
 
 ### Vercel AI SDK 7
@@ -1304,7 +1307,7 @@ or cancellation failures are surfaced unchanged.
 
 ## Development
 
-Check the [development Node.js prerequisites](CONTRIBUTING.md#development),
+Check the [development Node.js prerequisites](https://github.com/Silmaril-Security/sdk-typescript/blob/main/CONTRIBUTING.md#development),
 then run the full local check before opening a PR:
 
 ```sh
@@ -1313,14 +1316,17 @@ npm run lint
 npm run typecheck
 npm test
 npm run build
+npm run test:package
+npm pack --dry-run
 ```
 
 ## Publishing
 
-Update the package version and changelog in a pull request. The
+Update the version in `package.json`, `package-lock.json`, and `SDK_VERSION` in
+`src/firewall.ts` together. Add the matching changelog entry in the same PR. The
 [release workflow](https://github.com/Silmaril-Security/sdk-typescript/actions/workflows/release.yml)
 builds and publishes from `main` and creates the matching Git tag. See
-[release notes for maintainers](CONTRIBUTING.md#release-notes) for recovery
+[release notes for maintainers](https://github.com/Silmaril-Security/sdk-typescript/blob/main/CONTRIBUTING.md#release-notes) for recovery
 when a tag exists without its npm version.
 
 ## License
