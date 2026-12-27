@@ -2,7 +2,7 @@
 
 ## Supported Versions
 
-Security fixes are made against the latest published `0.x` release line.
+Security fixes are made against the latest published `1.x` release line.
 Consumers should pin to the latest npm version of `@silmaril-security/sdk`.
 
 ## Reporting a Vulnerability
