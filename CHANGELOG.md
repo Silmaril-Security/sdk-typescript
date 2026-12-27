@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.1
+
+- Preserve caller cancellation reasons during retries and clarify how decision review and custom outcome errors interact.
+
 ## 1.2.0
 
 - Add the `decision` review level (Classify contract 2.2.0). The decision model
