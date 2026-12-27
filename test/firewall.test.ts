@@ -1525,15 +1525,17 @@ describe("Firewall — cancellation", () => {
     expect((error as Error).name).toBe("AbortError");
   });
 
-  it("aborts during the 429 retry wait without sending another request", async () => {
+  it.each([
+    { review: undefined, reason: new Error("cancelled during backoff") },
+    { review: "decision" as const, reason: new SilmarilApiError({ status: 404, statusText: "Not Found", body: "" }) },
+  ])("preserves the caller's retry cancellation reason with review $review", async ({ review, reason }) => {
     vi.useFakeTimers();
     try {
       const { calls } = controlledFetch();
       const fw = new Firewall({ apiKey: "sk-test", apiUrl: TEST_API_URL });
       const controller = new AbortController();
-      const reason = new Error("cancelled during backoff");
 
-      const promise = fw.classify("x", { signal: controller.signal });
+      const promise = fw.classify("x", { signal: controller.signal, ...(review ? { review } : {}) });
       promise.catch(() => {
         // Keep the unhandled-rejection handler quiet while we drive timers.
       });

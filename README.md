@@ -100,10 +100,11 @@ SDK sends the same request to `/classify` and returns that response, success or
 error. A successful fallback is remembered on the client instance, so later
 calls go straight to `/classify`. A call that sends custom outcomes never falls
 back: it always calls `/v2/classify` and throws `OutcomesCompatibilityError`
-when that answers 404 or 405, or 403 with API Gateway's missing-route answer;
-any other 403 is a `SilmarilApiError`. A call with decision review never falls
-back either, and throws `ReviewCompatibilityError` when `/v2/classify` answers
-403, 404, or 405. Results from `/classify` carry the same
+when that answers 404 or 405, or 403 with API Gateway's missing-route answer.
+This rule takes precedence over decision review. With decision review, the
+client never falls back and throws `ReviewCompatibilityError` for any remaining
+403, 404 or 405. Without decision review, other 403 responses to custom
+outcomes raise `SilmarilApiError`. Results from `/classify` carry the same
 `action`, `source`, `outcome`, `governance`, and `modelId`, while `confidence`
 and `severity` are absent. A successful response without a `results` key is read
 the same way whichever path returned it, because an intermediary can route
@@ -208,7 +209,9 @@ recall gate would pass, and no judge runs, so results carry no `confidence` or
 even after the client has fallen back to `/classify`. When `/v2/classify`
 answers it with 403, 404 or 405, the call throws `ReviewCompatibilityError`
 with no `acknowledgedReview`, because the deployment does not offer decision
-review. A deployment older than 2.2.0 refuses the level with HTTP 400, which
+review. If you also send custom outcomes, a missing route instead throws
+`OutcomesCompatibilityError` as described in [configuration](#configuration).
+A deployment older than 2.2.0 refuses the level with HTTP 400, which
 throws `SilmarilApiError`.
 
 TypeScript:
@@ -495,7 +498,8 @@ custom outcomes ignores a malformed `outcomes` field and the response's
 `/v2/classify` is missing, answering 404 or 405, or 403 with API Gateway's
 `Missing Authentication Token`, the error's `cause` is that response; the call
 is not sent to `/classify`, and the next call tries `/v2/classify` again. Any
-other 403, such as a rejected API key, is the usual `SilmarilApiError`.
+other 403 throws `ReviewCompatibilityError` with decision review and
+`SilmarilApiError` otherwise.
 Fail-open adapters propagate `OutcomesCompatibilityError`, and a background
 check in Shadow or Warn mode reports it through `flush()`: every `flush()`
 waiting when the check failed rejects with it, and a later one does not. An
@@ -708,7 +712,8 @@ identity and does not change enforcement behavior.
   response is not retried; prior transient rate-limit responses may already
   have been retried. It is also thrown when `/v2/classify` answers a call with
   decision review with 403, 404 or 405, and then carries the API error as its
-  `cause`. Fail-open adapters propagate the compatibility error.
+  `cause`. A missing route with custom outcomes takes precedence and throws
+  `OutcomesCompatibilityError`. Fail-open adapters propagate the compatibility error.
 
 - `OutcomesCompatibilityError`: thrown when a call sent custom outcomes and the
   deployment did not evaluate them or refused them. Fail-open adapters

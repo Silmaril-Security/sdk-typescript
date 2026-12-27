@@ -1084,6 +1084,7 @@ export class Firewall {
       try {
         return decode(await this.postWithRetry(this.endpoints.version2, body, callerSignal));
       } catch (error) {
+        if (callerSignal?.aborted && error === callerSignal.reason) throw error;
         if (outcomesSent && refusesOutcomes(error)) {
           throw new OutcomesCompatibilityError(
             `the deployment refused the request: ${error.body.slice(0, 300)}`,
