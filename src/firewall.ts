@@ -55,7 +55,7 @@ import type {
   Severity,
 } from "./types.js";
 
-export const SDK_VERSION = "1.2.0";
+export const SDK_VERSION = "1.2.1";
 export const DEFAULT_TIMEOUT_MS = 10_000;
 const VERSION_1_PATH = "/classify";
 const VERSION_2_PATH = "/v2/classify";
@@ -1084,6 +1084,7 @@ export class Firewall {
       try {
         return decode(await this.postWithRetry(this.endpoints.version2, body, callerSignal));
       } catch (error) {
+        if (callerSignal?.aborted && error === callerSignal.reason) throw error;
         if (outcomesSent && refusesOutcomes(error)) {
           throw new OutcomesCompatibilityError(
             `the deployment refused the request: ${error.body.slice(0, 300)}`,
