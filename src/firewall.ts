@@ -662,12 +662,10 @@ function createAttemptSignal(timeoutMs: number, callerSignal?: AbortSignal): Att
     // Body disposal may never settle, so do not wait for finally to release
     // a timer that could keep a command hook alive beyond the caller deadline.
     clearTimeout(timer);
-    // Native fetch adds a stack to object rejections, which throws for frozen reasons.
-    const reason: unknown = callerSignal?.reason;
-    if (reason !== null && typeof reason === "object" && !Object.isExtensible(reason)) {
-      substitute = new DOMException("The caller cancelled the request", "AbortError");
-    }
-    controller.abort(substitute ?? reason);
+    // Native fetch can write a stack to the rejection. Keep caller-owned
+    // values out of fetch and restore them only for this attempt's abort.
+    substitute = new DOMException("The caller cancelled the request", "AbortError");
+    controller.abort(substitute);
   };
   callerSignal?.addEventListener("abort", onCallerAbort, { once: true });
   return {
