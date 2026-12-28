@@ -55,7 +55,7 @@ import type {
   Severity,
 } from "./types.js";
 
-export const SDK_VERSION = "1.2.1";
+export const SDK_VERSION = "1.2.2";
 export const DEFAULT_TIMEOUT_MS = 10_000;
 const VERSION_1_PATH = "/classify";
 const VERSION_2_PATH = "/v2/classify";
@@ -641,6 +641,7 @@ async function underAttemptSignal<T>(read: () => Promise<T>, signal: AbortSignal
 
 interface AttemptSignal {
   readonly signal: AbortSignal;
+  restoreReason(error: unknown): unknown;
   dispose(): void;
 }
 
@@ -656,15 +657,22 @@ function createAttemptSignal(timeoutMs: number, callerSignal?: AbortSignal): Att
       new DOMException("The operation was aborted due to timeout", "TimeoutError"),
     );
   }, timeoutMs);
+  let substitute: DOMException | undefined;
   const onCallerAbort = (): void => {
     // Body disposal may never settle, so do not wait for finally to release
     // a timer that could keep a command hook alive beyond the caller deadline.
     clearTimeout(timer);
-    controller.abort(callerSignal?.reason);
+    // Native fetch adds a stack to object rejections, which throws for frozen reasons.
+    const reason: unknown = callerSignal?.reason;
+    if (reason !== null && typeof reason === "object" && !Object.isExtensible(reason)) {
+      substitute = new DOMException("The caller cancelled the request", "AbortError");
+    }
+    controller.abort(substitute ?? reason);
   };
   callerSignal?.addEventListener("abort", onCallerAbort, { once: true });
   return {
     signal: controller.signal,
+    restoreReason: error => substitute && error === substitute ? callerSignal?.reason : error,
     dispose: () => {
       clearTimeout(timer);
       callerSignal?.removeEventListener("abort", onCallerAbort);
@@ -1147,6 +1155,8 @@ export class Firewall {
           );
         }
         await raceWithSignal(() => releaseDiscardedResponseBody(response), attemptSignal.signal);
+      } catch (error) {
+        throw attemptSignal.restoreReason(error);
       } finally {
         attemptSignal.dispose();
       }

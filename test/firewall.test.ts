@@ -1512,6 +1512,18 @@ describe("Firewall — cancellation", () => {
     expect(calls).toHaveLength(1);
   });
 
+  it("keeps a frozen caller reason away from native fetch stack capture", async () => {
+    const { calls } = controlledFetch();
+    const fw = new Firewall({ apiKey: "sk-test", apiUrl: TEST_API_URL });
+    const controller = new AbortController();
+    const reason = Object.freeze(new Error("cancelled"));
+    const promise = fw.classify("x", { signal: controller.signal });
+    await flush();
+    controller.abort(reason);
+    await expect(promise).rejects.toBe(reason);
+    expect(Object.isExtensible(calls[0]!.signal!.reason)).toBe(true);
+  });
+
   it("uses the platform AbortError when the caller aborts without a reason", async () => {
     controlledFetch();
     const fw = new Firewall({ apiKey: "sk-test", apiUrl: TEST_API_URL });
