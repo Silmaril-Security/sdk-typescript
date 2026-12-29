@@ -3,6 +3,7 @@
 
 import base64
 import hashlib
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -23,10 +24,9 @@ node() {
 }
 sleep() { :; }
 npm() {
-  if [[ "$*" == "view @silmaril-security/sdk dist-tags.latest --prefer-online" ]]; then
-    [[ "$NPM_DIST_TAG" == latest ]] || return 99
+  if [[ "$*" == "view @silmaril-security/sdk dist-tags --json --prefer-online" ]]; then
     [[ "$LATEST" != unavailable ]] || return 3
-    echo "$LATEST"
+    echo "$TAGS"
     return 0
   fi
   if [[ "$*" == "publish ./dist-package/sdk.tgz --access public --tag $NPM_DIST_TAG" ]]; then
@@ -84,7 +84,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
 
     def run_step(self, step, workdir, *, tag, registry=200, release=200, version="1.2.3",
                  dist_tag="latest", publish_status=0, integrity="", lookup_failures=0, latest="1.2.2",
-                 existing_integrity="missing"):
+                 existing_integrity="missing", next_version=None):
         env = {
             **os.environ,
             "GITHUB_OUTPUT": str(workdir / "output"),
@@ -94,6 +94,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
             "NPM_DIST_TAG": dist_tag,
             "NPM_VERSION": version,
             "LATEST": latest,
+            "TAGS": json.dumps({"latest": latest, **({"next": next_version} if next_version is not None else {})}),
             "EXISTING_INTEGRITY": existing_integrity,
             "PUBLISH_STATUS": str(publish_status),
             "REGISTRY_INTEGRITY": integrity,
@@ -150,6 +151,20 @@ class ReleaseWorkflowTests(unittest.TestCase):
                                         version=version, dist_tag=outputs["dist_tag"])
                 self.assertEqual(release.returncode, 0, release.stdout + release.stderr)
                 self.assertTrue((workdir / "release-created").exists())
+
+    def test_prerelease_rechecks_next_before_publishing(self):
+        for current, allowed in [
+            (None, True), ("1.3.0-beta.11", True), ("1.3.0-rc.2", True),
+            ("1.3.0-rc.11", False), ("1.3.0-rc.10.1", False), ("1.3.0", False),
+            ("1.4.0-alpha", False), ("invalid", False),
+        ]:
+            with self.subTest(current=current), tempfile.TemporaryDirectory() as temp:
+                workdir = Path(temp)
+                self.qualified_tarball(workdir)
+                result = self.run_step(self.publish, workdir, tag=2, version="1.3.0-rc.10",
+                                       dist_tag="next", next_version=current)
+                self.assertEqual(result.returncode == 0, allowed, result.stdout + result.stderr)
+                self.assertEqual((workdir / "publish-tag").exists(), allowed)
 
     def test_stable_publish_rechecks_latest_under_release_lock(self):
         for latest, allowed in [
