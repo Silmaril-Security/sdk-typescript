@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.2
+
+- Preserve immutable cancellation reasons when native fetch aborts.
+
 ## 1.2.1
 
 - Preserve caller cancellation reasons during retries and clarify how decision review and custom outcome errors interact.

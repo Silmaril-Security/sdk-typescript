@@ -1512,6 +1512,27 @@ describe("Firewall — cancellation", () => {
     expect(calls).toHaveLength(1);
   });
 
+  it.each([
+    { kind: "frozen", reason: Object.freeze(new Error("cancelled")) },
+    { kind: "locked stack", reason: Object.defineProperty({}, "stack", { value: "cancelled" }) },
+  ])("restores the $kind caller reason after a native fetch abort", async ({ reason }) => {
+    const controller = new AbortController();
+    const server = createServer((request) => {
+      request.resume();
+      controller.abort(reason);
+    });
+    const sockets = trackServerSockets(server);
+    try {
+      const url = await listenOnLoopback(server);
+      vi.stubGlobal("fetch", NATIVE_FETCH);
+      const fw = new Firewall({ apiKey: "sk-test", apiUrl: `${url}/classify` });
+      await expect(fw.classify("x", { signal: controller.signal })).rejects.toBe(reason);
+      expect(controller.signal.aborted).toBe(true);
+    } finally {
+      await closeLoopbackServer(server, sockets);
+    }
+  });
+
   it("uses the platform AbortError when the caller aborts without a reason", async () => {
     controlledFetch();
     const fw = new Firewall({ apiKey: "sk-test", apiUrl: TEST_API_URL });
@@ -1770,13 +1791,12 @@ describe("Firewall — cancellation", () => {
         expect(fetchMock).toHaveBeenCalledTimes(1);
         const attemptSignal = fetchMock.mock.calls[0]![1]!.signal!;
         expect(attemptSignal.reason).toMatchObject({
-          name: kind === "caller abort" ? "Error" : "TimeoutError",
+          name: kind === "caller abort" ? "AbortError" : "TimeoutError",
         });
-        if (kind === "caller abort") {
-          expect(attemptSignal.reason).toBe(reason);
-        }
         expect(rejection).toHaveBeenCalledTimes(1);
-        expect(rejection.mock.calls[0]![0]).toBe(attemptSignal.reason);
+        expect(rejection.mock.calls[0]![0]).toBe(
+          kind === "caller abort" ? reason : attemptSignal.reason,
+        );
         if (phase !== "text read") {
           expect(cancel).toHaveBeenCalledTimes(1);
           expect(stream.locked).toBe(false);
