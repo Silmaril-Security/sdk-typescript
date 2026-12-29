@@ -164,7 +164,7 @@ export interface ProtectOptions<TResult> extends Omit<ClassifyOptions, "outcomes
   signal?: AbortSignal;
   /** Input classified while the operation runs. */
   text: string;
-  /** Extracts model output to classify as llm_output before the result is returned. */
+  /** Extracts llm_output before return. Block waits for its verdict. Shadow and Warn queue the check. */
   output?: (result: TResult) => string;
 }
 

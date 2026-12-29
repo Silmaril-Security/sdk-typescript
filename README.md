@@ -35,10 +35,10 @@ This SDK is distributed as an npm package.
 npm install @silmaril-security/sdk
 ```
 
-After version 1.2.1 is published to npm, pin it for reproducible installs:
+After version 1.2.2 is published to npm, pin it for reproducible installs:
 
 ```sh
-npm install @silmaril-security/sdk@1.2.1
+npm install @silmaril-security/sdk@1.2.2
 ```
 
 Requires Node 20 or later.
@@ -825,8 +825,10 @@ set, the result is withheld until the verdict arrives and a block throws
 `FirewallBlockedException`. The `signal` passed to your call aborts when the
 block lands first; a call that ignores it keeps running and its result is
 discarded. In Shadow and Warn the result is returned immediately and the
-classification finishes in the background. The optional `output` extractor
-classifies the result as `llm_output` before it is returned.
+classification finishes in the background. If you supply `output`, the SDK
+extracts text from a successful result before returning it. In Block mode it
+waits for the `llm_output` check. In Shadow and Warn it queues that check in
+the background.
 
 Use `protect()` only for calls whose effect can be discarded. Classify the
 arguments of a tool that writes with `classify()` before running it.
