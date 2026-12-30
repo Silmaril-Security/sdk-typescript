@@ -55,7 +55,7 @@ import type {
   Severity,
 } from "./types.js";
 
-export const SDK_VERSION = "1.2.2";
+export const SDK_VERSION = "1.2.3";
 export const DEFAULT_TIMEOUT_MS = 10_000;
 const VERSION_1_PATH = "/classify";
 const VERSION_2_PATH = "/v2/classify";
@@ -210,9 +210,6 @@ function blockResultFromDecision(
   if (!isRecord(decision) || typeof decision.action !== "string") {
     throw new Error("Firewall: response result action must be a string");
   }
-  if (outcomesSent && !Object.hasOwn(decision, "outcomes")) {
-    throw new OutcomesCompatibilityError("the response has no outcomes field");
-  }
   return Object.freeze({
     action: decision.action === "allow" ? "allow" : "block",
     ...surfaced("source", decision.source),
@@ -278,8 +275,13 @@ export function blockResultsFromResponse(
   if (outcomesSent && !(isRecord(body) && "results" in body)) {
     throw new OutcomesCompatibilityError("the deployment answered with a version 1 response");
   }
-  verifyReviewAcknowledgement(isRecord(body) ? body.review : undefined, requestedReview);
   const { results, modes } = wireDecisions(body);
+  // Waiting flushes need the outcomes error even when review is also absent.
+  if (outcomesSent && Array.isArray(results)
+    && results.some((item) => isRecord(item) && !Object.hasOwn(item, "outcomes"))) {
+    throw new OutcomesCompatibilityError("the response has no outcomes field");
+  }
+  verifyReviewAcknowledgement(isRecord(body) ? body.review : undefined, requestedReview);
   if (!Array.isArray(results)) {
     throw new Error("Firewall: response results must be an array");
   }
