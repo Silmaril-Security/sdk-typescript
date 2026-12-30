@@ -272,16 +272,18 @@ export function blockResultsFromResponse(
   requestedReview?: ReviewLevel,
   outcomesSent = false,
 ): BlockResult[] {
-  if (outcomesSent && !(isRecord(body) && "results" in body)) {
-    throw new OutcomesCompatibilityError("the deployment answered with a version 1 response");
-  }
-  const { results, modes } = wireDecisions(body);
-  // Waiting flushes need the outcomes error even when review is also absent.
-  if (outcomesSent && Array.isArray(results)
-    && results.some((item) => isRecord(item) && !Object.hasOwn(item, "outcomes"))) {
-    throw new OutcomesCompatibilityError("the response has no outcomes field");
+  if (outcomesSent) {
+    if (!(isRecord(body) && "results" in body)) {
+      throw new OutcomesCompatibilityError("the deployment answered with a version 1 response");
+    }
+    // Waiting flushes need the outcomes error even when review is also absent.
+    if (Array.isArray(body.results)
+      && body.results.some((item) => isRecord(item) && !Object.hasOwn(item, "outcomes"))) {
+      throw new OutcomesCompatibilityError("the response has no outcomes field");
+    }
   }
   verifyReviewAcknowledgement(isRecord(body) ? body.review : undefined, requestedReview);
+  const { results, modes } = wireDecisions(body);
   if (!Array.isArray(results)) {
     throw new Error("Firewall: response results must be an array");
   }
