@@ -84,7 +84,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
 
     def run_step(self, step, workdir, *, tag, registry=200, release=200, version="1.2.3",
                  dist_tag="latest", publish_status=0, integrity="", lookup_failures=0, latest="1.2.2",
-                 existing_integrity="missing", next_version=None):
+                 existing_integrity="missing", next_version=None, tag_response=None):
         env = {
             **os.environ,
             "GITHUB_OUTPUT": str(workdir / "output"),
@@ -94,7 +94,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
             "NPM_DIST_TAG": dist_tag,
             "NPM_VERSION": version,
             "LATEST": latest,
-            "TAGS": json.dumps({"latest": latest, **({"next": next_version} if next_version is not None else {})}),
+            "TAGS": json.dumps(tag_response if tag_response is not None else {"latest": latest, **({"next": next_version} if next_version is not None else {})}),
             "EXISTING_INTEGRITY": existing_integrity,
             "PUBLISH_STATUS": str(publish_status),
             "REGISTRY_INTEGRITY": integrity,
@@ -163,6 +163,24 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 self.qualified_tarball(workdir)
                 result = self.run_step(self.publish, workdir, tag=2, version="1.3.0-rc.10",
                                        dist_tag="next", next_version=current)
+                self.assertEqual(result.returncode == 0, allowed, result.stdout + result.stderr)
+                self.assertEqual((workdir / "publish-tag").exists(), allowed)
+
+    def test_npm_12_accepts_one_package_and_preserves_channel_order(self):
+        for response, channel, allowed in [
+            ([{"latest": "1.2.1"}], "latest", True),
+            ([{"latest": "1.2.4"}], "latest", False),
+            ([{"latest": "1.2.1", "next": "1.2.3-rc.2"}], "next", False),
+            ([], "latest", False),
+            ([{"latest": "1.2.1"}, {"latest": "1.2.2"}], "latest", False),
+            (["1.2.1"], "latest", False),
+        ]:
+            with self.subTest(response=response), tempfile.TemporaryDirectory() as temp:
+                workdir = Path(temp)
+                self.qualified_tarball(workdir)
+                result = self.run_step(self.publish, workdir, tag=2, dist_tag=channel,
+                                       version="1.2.3" if channel == "latest" else "1.2.3-rc.1",
+                                       tag_response=response)
                 self.assertEqual(result.returncode == 0, allowed, result.stdout + result.stderr)
                 self.assertEqual((workdir / "publish-tag").exists(), allowed)
 

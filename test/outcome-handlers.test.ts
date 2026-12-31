@@ -435,6 +435,22 @@ describe("a deployment that did not evaluate custom outcomes", () => {
     await expect(fw.flush()).resolves.toBeUndefined();
   });
 
+  it("reports missing outcomes to a waiting flush even when review is also missing", async () => {
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    vi.stubGlobal("fetch", async () => {
+      await pending;
+      return new Response(JSON.stringify(decisions(allowed())));
+    });
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const fw = firewall({ mode: "shadow", review: "deep", outcomes: { scraping: SCRAPING } });
+    await fw.protect(async () => "answer", { text: "question" });
+    const waiting = fw.flush();
+    release();
+    await expect(waiting).rejects.toBeInstanceOf(OutcomesCompatibilityError);
+    await expect(fw.flush()).resolves.toBeUndefined();
+  });
+
   it("rejects every flush waiting when a background check's outcomes were not evaluated, and no later one", async () => {
     let releaseSlow!: () => void;
     const slow = new Promise<void>((resolve) => { releaseSlow = resolve; });

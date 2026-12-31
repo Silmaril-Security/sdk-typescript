@@ -35,10 +35,10 @@ This SDK is distributed as an npm package.
 npm install @silmaril-security/sdk
 ```
 
-After version 1.2.2 is published to npm, pin it for reproducible installs:
+After version 1.2.3 is published to npm, pin it for reproducible installs:
 
 ```sh
-npm install @silmaril-security/sdk@1.2.2
+npm install @silmaril-security/sdk@1.2.3
 ```
 
 Requires Node 20 or later.
@@ -712,8 +712,8 @@ identity and does not change enforcement behavior.
   response is not retried; prior transient rate-limit responses may already
   have been retried. It is also thrown when `/v2/classify` answers a call with
   decision review with 403, 404 or 405, and then carries the API error as its
-  `cause`. A missing route with custom outcomes takes precedence and throws
-  `OutcomesCompatibilityError`. Fail-open adapters propagate the compatibility error.
+  `cause`. When sending custom outcomes, a missing route or absent
+  `outcomes` field takes precedence and throws `OutcomesCompatibilityError`. Fail-open adapters propagate the compatibility error.
 
 - `OutcomesCompatibilityError`: thrown when a call sent custom outcomes and the
   deployment did not evaluate them or refused them. Fail-open adapters

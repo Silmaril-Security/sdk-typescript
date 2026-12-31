@@ -276,6 +276,7 @@ async function buildLangChainHandler(
     try {
       result = await queue(() => firewall.classify(text, request));
     } catch (err) {
+      request.signal?.throwIfAborted();
       if (isReviewCompatibilityError(err) || isOutcomesCompatibilityError(err)) {
         throw err;
       }
@@ -315,8 +316,10 @@ async function buildLangChainHandler(
     text: string, hook: HookLabel, runId: string, toolName?: string, onAllowed?: () => void, toolInput?: unknown,
   ): Promise<void> => {
     const answers = hold !== undefined && (native || threads.root(runId) === runId);
+    const signal = background ? undefined : boundIdentity?.signal ?? ensureConfig().signal;
     const request: ClassifyOptions = {
       hook,
+      ...(signal === undefined ? {} : { signal }),
       metadata: {
         langgraph: { run_id: runId },
         ...(threads.get(runId) === undefined ? {} : { conversationId: threads.get(runId) }),
@@ -332,7 +335,7 @@ async function buildLangChainHandler(
       if (await classifyEvent(text, hook, runId, request, toolName, queue, answers, toolInput)) onAllowed?.();
     };
     const queued = (call: () => Promise<BlockResult>): Promise<BlockResult> =>
-      firewall.pending.submit(call, conversation);
+      firewall.pending.submit(call, conversation, signal);
     try {
       if (background) {
         void firewall.observe(text, request).then((result) => {

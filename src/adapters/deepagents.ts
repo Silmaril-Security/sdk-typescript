@@ -448,12 +448,13 @@ export function createDeepAgentsMiddleware(firewall: Firewall, middlewareOptions
 
   // The request is built when the check is prepared, so a queued check never reads live agent state.
   const prepare = (
+    config: ReturnType<typeof ensureConfig>,
     text: string, hook: HookLabel, conversationId: string | undefined, toolName?: string, toolInput?: unknown,
   ): ((queue: (call: () => Promise<BlockResult>) => Promise<BlockResult>) => Promise<Decision>) => {
     if (!text.trim()) return async () => ({ enforce: false, mode: effectiveMode });
-    const config = ensureConfig();
     const request: ClassifyOptions = {
       hook,
+      ...(background || config.signal === undefined ? {} : { signal: config.signal }),
       ...(toolName === undefined ? {} : { toolName }),
       ...(effectiveMode === undefined ? {} : { mode: effectiveMode }),
       ...(options.outcomes === undefined ? {} : { outcomes: options.outcomes }),
@@ -471,6 +472,7 @@ export function createDeepAgentsMiddleware(firewall: Firewall, middlewareOptions
       try {
         result = await queue(() => firewall.classify(text, request));
       } catch (error) {
+        request.signal?.throwIfAborted();
         if (isReviewCompatibilityError(error) || isOutcomesCompatibilityError(error)) throw error;
         if (options.failOpen === false) throw error;
         return { enforce: false, mode: effectiveMode };
@@ -482,9 +484,10 @@ export function createDeepAgentsMiddleware(firewall: Firewall, middlewareOptions
   const classify = (
     text: string, hook: HookLabel, conversationId: string | undefined, toolName?: string, toolInput?: unknown,
   ): Promise<Decision> => {
-    const check = prepare(text, hook, conversationId, toolName, toolInput);
+    const config = ensureConfig();
+    const check = prepare(config, text, hook, conversationId, toolName, toolInput);
     const conversation = conversationOf({ conversationId });
-    const decision = check(queued ? (call) => firewall.pending.submit(call, conversation) : (call) => call());
+    const decision = check(queued ? (call) => firewall.pending.submit(call, conversation, config.signal) : (call) => call());
     decision.catch(() => undefined);
     return decision;
   };

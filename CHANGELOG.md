@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.2.3
+
+- Report unevaluated custom outcomes to waiting flushes even when a response also omits the review acknowledgement.
+- Recognize the npm 12 distribution tag response during publication.
+
 ## 1.2.2
 
 - Preserve immutable cancellation reasons when native fetch aborts.

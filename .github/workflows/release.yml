@@ -240,6 +240,9 @@ jobs:
 
           candidate, channel, metadata = sys.argv[1:]
           tags = json.loads(metadata)
+          # npm 12 wraps the single package's dist-tags object in an array.
+          if isinstance(tags, list) and len(tags) == 1:
+              tags = tags[0]
           if not isinstance(tags, dict) or not tags.get("latest"):
               sys.exit("::error::Could not confirm npm distribution tags")
           proposed = precedence(candidate)
