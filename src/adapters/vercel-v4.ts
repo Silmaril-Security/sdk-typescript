@@ -41,8 +41,9 @@ export class VercelV4BufferLimitError extends Error {
 
 export interface VercelV4MiddlewareOptions extends MiddlewareOptions {
   /**
-   * Maximum estimated bytes retained while Block-mode output is awaiting a
-   * verdict. Circular or otherwise non-serializable parts fail closed.
+   * Maximum combined UTF-8 bytes in active text and tool input segments in
+   * every mode. Block mode also applies this limit separately to the estimated
+   * size of parts held for a verdict. Non-serializable parts fail closed.
    */
   maxBufferedBytes?: number;
   /** Maximum retained stream parts and distinct content IDs. */

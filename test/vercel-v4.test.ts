@@ -468,3 +468,27 @@ describe("Vercel AI SDK 7 middleware", () => {
     expect(observed).toEqual([]);
   });
 });
+
+for (const mode of ["warn", "shadow"] as const) {
+  it.each(["text", "tool-input"])(`counts UTF-8 bytes across active %s deltas in ${mode}`, async (kind) => {
+    for (const limit of [4, 5]) {
+      const client = makeFirewall();
+      vi.spyOn(client, "observe").mockResolvedValue(undefined);
+      const middleware = createMiddlewareV4(client, {
+        mode, scanInput: false, scanOutput: true, scanToolCalls: true, maxBufferedBytes: limit,
+      });
+      const parts = [
+        { type: kind + "-start", id: "a", ...(kind === "tool-input" ? { toolName: "search", inputEncoding: "text" as const } : {}) },
+        { type: kind + "-delta", id: "a", delta: "ca" },
+        { type: kind + "-delta", id: "a", delta: "fé" },
+        { type: kind + "-end", id: "a" },
+      ];
+      const { stream } = await middleware.wrapStream({
+        params: { prompt: emptyPrompt },
+        doStream: async () => ({ stream: partStream(parts) }),
+      });
+      if (limit === 4) await expect(collect(stream)).rejects.toBeInstanceOf(VercelV4BufferLimitError);
+      else await expect(collect(stream)).resolves.toEqual(parts);
+    }
+  });
+}
