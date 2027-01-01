@@ -281,8 +281,17 @@ export function blockResultsFromResponse(
       && body.results.some((item) => isRecord(item) && !Object.hasOwn(item, "outcomes"))) {
       throw new OutcomesCompatibilityError("the response has no outcomes field");
     }
-  } else {
+  }
+  try {
     verifyReviewAcknowledgement(isRecord(body) ? body.review : undefined, requestedReview);
+  } catch (error) {
+    // Only an outcomes compatibility error takes precedence over review.
+    if (outcomesSent && isRecord(body) && Array.isArray(body.results)) {
+      for (const item of body.results) {
+        if (isRecord(item)) outcomesFromDecision(item.outcomes, item.outcome, true);
+      }
+    }
+    throw error;
   }
   const { results, modes } = wireDecisions(body);
   if (!Array.isArray(results)) {
@@ -293,13 +302,9 @@ export function blockResultsFromResponse(
       `Firewall: response results length ${results.length} does not match submitted texts length ${inputCount}`,
     );
   }
-  const decoded = results.map((decision, index) =>
+  return results.map((decision, index) =>
     blockResultFromDecision(decision, resolveMode(modes[index], requestedMode), requestedReview, outcomesSent)
   );
-  if (outcomesSent) {
-    verifyReviewAcknowledgement(isRecord(body) ? body.review : undefined, requestedReview);
-  }
-  return decoded;
 }
 
 function wireDecisions(body: unknown): WireDecisions {

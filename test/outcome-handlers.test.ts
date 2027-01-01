@@ -436,8 +436,8 @@ describe("a deployment that did not evaluate custom outcomes", () => {
     await expect(fw.flush()).resolves.toBeUndefined();
   });
 
-  it("still requires review acknowledgement for valid outcomes", async () => {
-    runtime(CLEAN);
+  it.each([CLEAN, { body: decisions() }])("still requires review acknowledgement for valid outcomes or an empty result list", async (reply) => {
+    runtime(reply);
     const fw = firewall({ review: "deep", outcomes: { scraping: SCRAPING } });
     await expect(fw.classify("event")).rejects.toBeInstanceOf(ReviewCompatibilityError);
   });
