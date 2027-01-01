@@ -50,7 +50,7 @@ export interface BlockResult {
   readonly confidence?: Confidence;
   readonly severity?: Severity;
   readonly outcome?: string;
-  /** Every outcome that triggered: built-in outcomes first, then custom outcomes in declaration order. */
+  /** Triggered outcomes in order, with built-ins first, organization defaults by slug, then request outcomes in declaration order. */
   readonly outcomes?: readonly string[];
   readonly governance?: GovernanceDecision;
   readonly modelId?: string;

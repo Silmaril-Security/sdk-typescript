@@ -8,6 +8,7 @@ import {
   FirewallMiddlewareError,
   HookLabel,
   OutcomesCompatibilityError,
+  ReviewCompatibilityError,
   SilmarilApiError,
   isOutcomesCompatibilityError,
   type OutcomeContext,
@@ -435,19 +436,25 @@ describe("a deployment that did not evaluate custom outcomes", () => {
     await expect(fw.flush()).resolves.toBeUndefined();
   });
 
-  it("reports missing outcomes to a waiting flush even when review is also missing", async () => {
+  it("still requires review acknowledgement for valid outcomes", async () => {
+    runtime(CLEAN);
+    const fw = firewall({ review: "deep", outcomes: { scraping: SCRAPING } });
+    await expect(fw.classify("event")).rejects.toBeInstanceOf(ReviewCompatibilityError);
+  });
+
+  it.each([{}, { outcomes: "scraping" }])("reports incompatible outcomes %j to waiting flushes when review is missing", async (fields) => {
     let release!: () => void;
     const pending = new Promise<void>((resolve) => { release = resolve; });
     vi.stubGlobal("fetch", async () => {
       await pending;
-      return new Response(JSON.stringify(decisions(allowed())));
+      return new Response(JSON.stringify(decisions(allowed(fields))));
     });
     vi.spyOn(console, "warn").mockImplementation(() => undefined);
     const fw = firewall({ mode: "shadow", review: "deep", outcomes: { scraping: SCRAPING } });
     await fw.protect(async () => "answer", { text: "question" });
-    const waiting = fw.flush();
+    const waiting = [fw.flush(), fw.flush()];
     release();
-    await expect(waiting).rejects.toBeInstanceOf(OutcomesCompatibilityError);
+    await Promise.all(waiting.map((flush) => expect(flush).rejects.toBeInstanceOf(OutcomesCompatibilityError)));
     await expect(fw.flush()).resolves.toBeUndefined();
   });
 

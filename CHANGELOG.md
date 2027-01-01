@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.4
+
+- Report incompatible custom outcomes to waiting flushes when the response also omits the review acknowledgement.
+
 ## 1.2.3
 
 - Report unevaluated custom outcomes to waiting flushes even when a response also omits the review acknowledgement.
