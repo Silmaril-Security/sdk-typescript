@@ -55,7 +55,7 @@ import type {
   Severity,
 } from "./types.js";
 
-export const SDK_VERSION = "1.2.3";
+export const SDK_VERSION = "1.2.4";
 export const DEFAULT_TIMEOUT_MS = 10_000;
 const VERSION_1_PATH = "/classify";
 const VERSION_2_PATH = "/v2/classify";
@@ -282,7 +282,17 @@ export function blockResultsFromResponse(
       throw new OutcomesCompatibilityError("the response has no outcomes field");
     }
   }
-  verifyReviewAcknowledgement(isRecord(body) ? body.review : undefined, requestedReview);
+  try {
+    verifyReviewAcknowledgement(isRecord(body) ? body.review : undefined, requestedReview);
+  } catch (error) {
+    // Only an outcomes compatibility error takes precedence over review.
+    if (outcomesSent && isRecord(body) && Array.isArray(body.results)) {
+      for (const item of body.results) {
+        if (isRecord(item)) outcomesFromDecision(item.outcomes, item.outcome, true);
+      }
+    }
+    throw error;
+  }
   const { results, modes } = wireDecisions(body);
   if (!Array.isArray(results)) {
     throw new Error("Firewall: response results must be an array");
