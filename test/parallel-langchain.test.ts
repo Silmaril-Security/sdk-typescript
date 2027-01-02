@@ -1,6 +1,7 @@
 // Copyright (c) 2024-2026 Silmaril Security Inc. All rights reserved.
 
 import { AIMessage, HumanMessage, ToolMessage } from "@langchain/core/messages";
+import { RunnableLambda } from "@langchain/core/runnables";
 import { ChatPromptTemplate } from "@langchain/core/prompts";
 import { FakeListChatModel } from "@langchain/core/utils/testing";
 import { describe, expect, it, vi } from "vitest";
@@ -233,6 +234,41 @@ describe("LangChain adapter in shadow mode", () => {
 });
 
 describe("LangChain parallel contract", () => {
+  it("reuses the pending read when the verdict arrives between chunks", async () => {
+    const held = heldFirewall();
+    const source = RunnableLambda.from((input: string) => input);
+    let releaseSecond!: () => void;
+    const second = new Promise<void>((resolve) => { releaseSecond = resolve; });
+    let readingSecond!: () => void;
+    const started = new Promise<void>((resolve) => { readingSecond = resolve; });
+    const upstream = (async function* () {
+      yield "first";
+      readingSecond();
+      await second;
+      yield "second";
+    })();
+    const reads = vi.spyOn(upstream, "next");
+    vi.spyOn(source, "transform").mockImplementation((_input, config) => {
+      const callbacks = config?.callbacks;
+      const [handler] = Array.isArray(callbacks) ? callbacks : callbacks?.handlers ?? [];
+      void (handler as unknown as Handler).handleChatModelStart({}, USER, "model");
+      return upstream;
+    });
+    const wrapped = await protectLangChainRunnable(held.firewall, source, { parallel: true });
+    const stream = wrapped.transform((async function* () { yield "question"; })());
+    const first = stream.next();
+    await Promise.all([held.started, started]);
+    held.release();
+    expect(await first).toEqual({ done: false, value: "first" });
+    const next = stream.next();
+    await settleQueue();
+    expect(reads).toHaveBeenCalledTimes(2);
+    releaseSecond();
+    expect(await next).toEqual({ done: false, value: "second" });
+    expect((await stream.next()).done).toBe(true);
+    expect(reads).toHaveBeenCalledTimes(3);
+  });
+
   it("runnable_stream_withholds_chunks_until_verdict", async () => {
     const held = heldFirewall();
     const model = await protectLangChainRunnable(
