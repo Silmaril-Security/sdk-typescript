@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.5
+
+- Avoid starting an extra LangChain read when yielding available chunks or waiting at the buffer limit.
+
 ## 1.2.3
 
 - Report unevaluated custom outcomes to waiting flushes even when a response also omits the review acknowledgement.
