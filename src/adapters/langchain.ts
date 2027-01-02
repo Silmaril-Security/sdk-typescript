@@ -645,7 +645,7 @@ async function* withheld<T>(upstream: AsyncIterable<T>, holds: readonly Deferred
     pending.catch(() => undefined);
     return pending;
   };
-  let next = pull();
+  let next: Promise<IteratorResult<T>> | undefined;
   try {
     for (;;) {
       let step: IteratorResult<T> | undefined;
@@ -659,14 +659,16 @@ async function* withheld<T>(upstream: AsyncIterable<T>, holds: readonly Deferred
           await Promise.all(holds.map((hold) => hold.settled()));
           continue;
         }
+        // A verdict can win the race while a read is pending. Reuse that read after draining.
+        next ??= pull();
         step = await Promise.race([next, Promise.all(holds.map((hold) => hold.settled())).then(() => undefined)]);
         if (step === undefined) continue;
       } else {
-        step = await next;
+        step = await (next ?? pull());
       }
+      next = undefined;
       if (step.done) break;
       buffer.push(step.value);
-      next = pull();
     }
     for (const hold of holds) await hold.join(HOLD);
     yield* buffer;

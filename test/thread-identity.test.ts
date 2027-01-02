@@ -531,6 +531,30 @@ describe("protected native LangChain runnable", () => {
     }
   });
 
+  it("closes an idle transform without requesting the next chunk", async () => {
+    const { firewall } = recordingFirewall();
+    const source = RunnableLambda.from((input: string) => input);
+    const resumed = vi.fn();
+    const closed = vi.fn();
+    vi.spyOn(source, "transform").mockImplementation(async function* () {
+      try {
+        yield "first";
+        resumed();
+        yield "second";
+      } finally {
+        closed();
+      }
+    });
+    const wrapped = await protectLangChainRunnable(firewall, source);
+    const inputs = (async function* () { yield "question"; })();
+    for await (const chunk of wrapped.transform(inputs)) {
+      expect(chunk).toBe("first");
+      break;
+    }
+    expect(closed).toHaveBeenCalledOnce();
+    expect(resumed).not.toHaveBeenCalled();
+  });
+
   it("cleans invocation handlers when a stream is closed early", async () => {
     const { firewall } = recordingFirewall();
     const underlying = echoModel();
